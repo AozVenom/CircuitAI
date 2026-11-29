@@ -392,12 +392,13 @@ void CEnemyManager::AddEnemyCost(const CEnemyUnit* e)
 	}
 	if (cdef->IsMobile()) {
 		mobileThreat += cdef->GetDefThreat() * initThrMod.inMobile;
+		if (e->GetAllyTeam() >= 0) mobileThreatByAlly[e->GetAllyTeam()] += cdef->GetDefThreat() * initThrMod.inMobile;
 		enemyMobileCost += e->GetCost();
 	} else {
 		staticThreat += cdef->GetDefThreat() * initThrMod.inStatic;
+		if (e->GetAllyTeam() >= 0) staticThreatByAlly[e->GetAllyTeam()] += cdef->GetDefThreat() * initThrMod.inStatic;
 	}
 }
-
 void CEnemyManager::DelEnemyCost(const CEnemyUnit* e)
 {
 	if (e->IsIgnore()) {
@@ -417,9 +418,11 @@ void CEnemyManager::DelEnemyCost(const CEnemyUnit* e)
 	}
 	if (cdef->IsMobile()) {
 		mobileThreat = std::max(mobileThreat - cdef->GetDefThreat() * initThrMod.inMobile, 0.f);
+		if (e->GetAllyTeam() >= 0) 		{ float& v = mobileThreatByAlly[e->GetAllyTeam()]; v = std::max(v - cdef->GetDefThreat() * initThrMod.inMobile, 0.f); }
 		enemyMobileCost = std::max(enemyMobileCost - e->GetCost(), 0.f);
 	} else {
 		staticThreat = std::max(staticThreat - cdef->GetDefThreat() * initThrMod.inStatic, 0.f);
+		if (e->GetAllyTeam() >= 0) 		{ float& v = staticThreatByAlly[e->GetAllyTeam()]; v = std::max(v - cdef->GetDefThreat() * initThrMod.inStatic, 0.f); }
 	}
 }
 

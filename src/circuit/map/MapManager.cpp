@@ -8,6 +8,7 @@
 #include "map/MapManager.h"
 #include "map/ThreatMap.h"
 #include "map/InfluenceMap.h"
+#include "map/OpponentHeatMap.h"
 #include "CircuitAI.h"
 
 #include "spring/SpringCallback.h"
@@ -39,12 +40,14 @@ CMapManager::CMapManager(CCircuitAI* circuit, float decloakRadius)
 
 	threatMap = new CThreatMap(this, decloakRadius);
 	inflMap = new CInfluenceMap(this);
+	heatMap = new COpponentHeatMap(this);
 }
 
 CMapManager::~CMapManager()
 {
 	delete threatMap;
 	delete inflMap;
+	delete heatMap;
 }
 
 void CMapManager::InitMaps()
@@ -64,6 +67,7 @@ void CMapManager::EnqueueUpdate()
 {
 	threatMap->EnqueueUpdate();
 	inflMap->EnqueueUpdate();
+	heatMap->Update();
 }
 
 bool CMapManager::IsUpdating() const

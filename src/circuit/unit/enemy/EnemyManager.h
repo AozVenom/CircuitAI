@@ -14,6 +14,7 @@
 #include "util/MaskHandler.h"
 
 #include <limits>
+#include <map>
 
 namespace terrain {
 	struct SArea;
@@ -88,6 +89,9 @@ public:
 	float GetMobileThreat() const { return mobileThreat; }
 	float GetStaticThreat() const { return staticThreat; }
 	float GetEnemyThreat() const { return mobileThreat + staticThreat; }
+ float GetMobileThreatByAlly(int allyTeam) const { auto it = mobileThreatByAlly.find(allyTeam); return (it == mobileThreatByAlly.end()) ? 0.f : it->second; }
+ float GetStaticThreatByAlly(int allyTeam) const { auto it = staticThreatByAlly.find(allyTeam); return (it == staticThreatByAlly.end()) ? 0.f : it->second; }
+ float GetEnemyThreatByAlly(int allyTeam) const { return GetMobileThreatByAlly(allyTeam) + GetStaticThreatByAlly(allyTeam); }
 	bool IsAirValid() const { return GetEnemyThreat(ROLE_TYPE(AA)) <= maxAAThreat; }
 
 	const std::vector<SEnemyGroup>& GetEnemyGroups() const { return enemyGroups; }
@@ -147,6 +151,8 @@ private:
 	float enemyMobileCost;
 	float mobileThreat;  // thr_mod.mobile applied
 	float staticThreat;  // thr_mod.static applied
+ std::map<int, float> mobileThreatByAlly; // NEW: per-opponent mobile threat
+ std::map<int, float> staticThreatByAlly; // NEW: per-opponent static threat
 	struct SInitThreatMod {
 		float inMobile;
 		float inStatic;

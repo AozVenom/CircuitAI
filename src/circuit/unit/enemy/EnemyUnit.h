@@ -64,6 +64,7 @@ struct SEnemyData {
 
 	ICoreUnit::Id id;  // FIXME: duplicate
 	float cost;
+ int allyTeam; // NEW: owning ally-team; -1 = unknown/fake
 	LM losStatus;
 
 	void SetInLOS()     { losStatus |= LosMask::LOS; }
@@ -113,6 +114,7 @@ public:
 
 	void SetCost(float value) { data.cost = value; }
 	float GetCost() const { return data.cost; }
+ int GetAllyTeam() const { return data.allyTeam; }
 
 	float GetRadius() const;
 	float GetHealth() const { return data.health; }
@@ -200,6 +202,7 @@ public:
 	CCircuitDef* GetCircuitDef() const { return data->GetCircuitDef(); }
 
 	float GetCost() const { return data->GetCost(); }
+ int GetAllyTeam() const { return data->GetAllyTeam(); }
 
 	float GetHealth() const { return data->GetHealth(); }
 	bool IsBeingBuilt() const { return data->IsBeingBuilt(); }

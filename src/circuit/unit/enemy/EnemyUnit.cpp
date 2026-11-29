@@ -97,6 +97,7 @@ CEnemyUnit::CEnemyUnit(Id unitId, Unit* unit, CCircuitDef* cdef)
 			.influence = 0.f,
 			.id = unitId,
 			.cost = 0.f,
+ .allyTeam = unit->GetAllyTeam(),
 			.losStatus = SEnemyData::LosMask::NONE})
 {
 	Init();
@@ -121,6 +122,7 @@ CEnemyUnit::CEnemyUnit(CCircuitDef* cdef, const AIFloat3& pos)
 			.influence = 0.f,
 			.id = -1,
 			.cost = cdef->GetCostM(),
+ .allyTeam = -1,
 			.losStatus = SEnemyData::LosMask::NONE})
 {
 }
@@ -190,6 +192,12 @@ void CEnemyUnit::UpdateInLosData()
 {
 	if (IsIgnore()) {
 		return;
+	}
+
+	// Radar-first contacts are created with allyTeam=-1 (owner hidden while radar-only).
+	// Fill it in on first LOS; this runs before AddEnemyCost, so per-ally buckets stay balanced.
+	if (data.allyTeam < 0) {
+		data.allyTeam = unit->GetAllyTeam();
 	}
 
 	if (!data.cdef->IsAbleToRepair() && (shield != nullptr)) {

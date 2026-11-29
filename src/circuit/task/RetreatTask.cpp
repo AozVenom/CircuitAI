@@ -21,6 +21,7 @@
 #include "unit/action/MoveAction.h"
 #include "unit/action/FightAction.h"
 #include "CircuitAI.h"
+#include "task/builder/CombatTask.h"  // [SAFE RADIUS]
 #include "util/Utils.h"
 
 #include "AISCommands.h"
@@ -151,6 +152,13 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 		range = factoryMgr->GetAssistRange() * 0.6f + pathfinder->GetSquareSize();
 	}
 
+	if (unit->GetCircuitDef()->IsRoleComm()) {  // [SAFE RADIUS] commander retreats only within its safe radius of base
+		const AIFloat3& homePos = circuit->GetSetupManager()->GetBasePos();
+		if (endPos.SqDistance2D(homePos) > SQUARE(CCombatTask::GetCommSafeRadius(circuit, unit))) {
+			endPos = homePos;
+		}
+	}
+
 //	const float minThreat = circuit->GetThreatMap()->GetUnitThreat(unit) * 0.125f;
 	std::shared_ptr<IPathQuery> query = pathfinder->CreatePathSingleQuery(
 			unit, circuit->GetThreatMap(),
@@ -229,6 +237,12 @@ void CRetreatTask::OnUnitIdle(CCircuitUnit* unit)
 	AIFloat3 haven = (repairer != nullptr) ? repairer->GetPos(frame) : factoryMgr->GetClosestHaven(unit);
 	if (!geom::is_valid(haven)) {
 		haven = circuit->GetSetupManager()->GetBasePos();
+	}
+	if (cdef->IsRoleComm()) {  // [SAFE RADIUS] same rule while moving to the haven
+		const AIFloat3& homePos = circuit->GetSetupManager()->GetBasePos();
+		if (haven.SqDistance2D(homePos) > SQUARE(CCombatTask::GetCommSafeRadius(circuit, unit))) {
+			haven = homePos;
+		}
 	}
 
 	const float maxDist = factoryMgr->GetAssistRange();

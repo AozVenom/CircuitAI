@@ -760,6 +760,9 @@ void CInitScript::RegisterMgr()
 	r = engine->RegisterGlobalProperty("CEnemyManager aiEnemyMgr", enemyMgr); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "float GetEnemyThreat(Type) const", asMETHODPR(CEnemyManager, GetEnemyThreat, (CCircuitDef::RoleT) const, float), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectProperty("CEnemyManager", "const float mobileThreat", asOFFSET(CEnemyManager, mobileThreat)); ASSERT(r >= 0);
+ r = engine->RegisterObjectMethod("CEnemyManager", "float GetEnemyThreatByAlly(int) const", asMETHOD(CEnemyManager, GetEnemyThreatByAlly), asCALL_THISCALL); ASSERT(r >= 0);
+ r = engine->RegisterObjectMethod("CEnemyManager", "float GetMobileThreatByAlly(int) const", asMETHOD(CEnemyManager, GetMobileThreatByAlly), asCALL_THISCALL); ASSERT(r >= 0);
+ r = engine->RegisterObjectMethod("CEnemyManager", "float GetStaticThreatByAlly(int) const", asMETHOD(CEnemyManager, GetStaticThreatByAlly), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "float GetEnemyCost(Type) const", asMETHOD(CEnemyManager, GetEnemyCost), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectProperty("CEnemyManager", "float maxAAThreat", asOFFSET(CEnemyManager, maxAAThreat)); ASSERT(r >= 0);
 

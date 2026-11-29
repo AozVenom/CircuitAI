@@ -257,13 +257,16 @@ void CSetupManager::FindNewBase(CCircuitUnit* unit)
 	CMetalManager* metalMgr = circuit->GetMetalManager();
 	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
 	const CMetalData::Clusters& clusters = metalMgr->GetClusters();
-	CMetalData::PointPredicate pred = [inflMap, terrainMgr, unit, &clusters](const int index) {
+	const AIFloat3 home = startPos;  // [BASE] stay near the spawn
+	CMetalData::PointPredicate pred = [inflMap, terrainMgr, unit, &clusters, home](const int index) {
 		const AIFloat3& pos = clusters[index].position;
-		return (inflMap->GetInfluenceAt(pos) > INFL_SAFE) && terrainMgr->CanReachAt(unit, pos, DEFAULT_SLACK);
+		return (inflMap->GetInfluenceAt(pos) > INFL_SAFE) && terrainMgr->CanReachAt(unit, pos, DEFAULT_SLACK)
+				&& (pos.SqDistance2D(home) < 800.f * 800.f);  // [BASE] [BASE FIX] never relocate far from the spawn (was 1500)
 	};
-	const int clusterId = metalMgr->FindNearestCluster(basePos, pred);
+	const int clusterId = metalMgr->FindNearestCluster(home, pred);  // [BASE FIX] nearest to the spawn, not to the current base
 	if (clusterId >= 0) {
-		circuit->GetSetupManager()->SetBasePos(clusters[clusterId].position);
+		const AIFloat3& np = clusters[clusterId].position;
+		circuit->GetSetupManager()->SetBasePos(np);
 	}
 }
 

@@ -13,6 +13,7 @@
 #include "scheduler/Scheduler.h"
 #include "script/FactoryScript.h"
 #include "setup/SetupManager.h"
+#include "task/builder/CombatTask.h"  // [THREAT PROD]
 #include "terrain/TerrainManager.h"
 #include "task/NilTask.h"
 #include "task/IdleTask.h"
@@ -1633,12 +1634,20 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 		std::tie(area, isValid) = terrainMgr->GetCurrentMapArea(bd, iS);
 		return isValid && ((area == nullptr) || terrainMgr->IsEnemyInArea(area));
 	};
+	// [THREAT PROD] Base under threat = the enemy force seen near base (last 2 min) is bigger than our army,
+	// or we are rebuilding after losing most of the army. Then: no new builders from factories (they used to
+	// come in batches of 3 while the base was being overrun), and response units may cost up to the threat
+	// instead of only up to our own army value (a wiped army disabled responses exactly when they were needed).
+	const CCombatTask::SHomeReserve homeState = CCombatTask::GetHomeReserve(circuit);
+	const bool underThreat = homeState.rebuild || ((homeState.threat > 150.f) && (homeState.army < homeState.threat));
+	const unsigned int workers = circuit->GetBuilderManager()->GetWorkerCount();
 	auto isAvailableDef = [&](CCircuitDef* bd) {
 		return (((bd->GetCloakCost() < .1f)/* || (energyNet > bd->GetCloakCost())*/ || !isEnergyStalling)
 			&& bd->IsAvailable(frame)
 			&& (isActive || bd->IsAttrRare())
 			&& terrainMgr->CanBeBuiltAt(bd, pos, range)
-			&& isEnemyInArea(bd));
+			&& isEnemyInArea(bd)
+			&& !(underThreat && bd->IsMobile() && (bd->IsBuilder() || !bd->IsAttacker()) && (workers >= 4)));  // [THREAT PROD] [THREAT FIX] no builders/unarmed units while overrun (keep at least 4 incl. commander)
 	};
 
 	const std::vector<float>& probs = GetFacTierProbs(facDef);
@@ -1668,7 +1677,7 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 	candidates.reserve(facDef.buildDefs.size());
 
 	CMilitaryManager* militaryMgr = circuit->GetMilitaryManager();
-	const float maxCost = militaryMgr->GetArmyCost();
+	const float maxCost = std::max(militaryMgr->GetArmyCost(), homeState.threat);  // [THREAT PROD] respond up to the threat
 	float magnitude = 0.f;
 	for (unsigned i = 0; i < facDef.buildDefs.size(); ++i) {
 		CCircuitDef* bd = facDef.buildDefs[i];

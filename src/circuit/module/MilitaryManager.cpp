@@ -20,6 +20,7 @@
 #include "task/IdleTask.h"
 #include "task/RetreatTask.h"
 #include "task/builder/DefenceTask.h"
+#include "task/builder/CombatTask.h"  // [THREAT PORC]
 #include "task/fighter/RallyTask.h"
 #include "task/fighter/GuardTask.h"
 #include "task/fighter/DefendTask.h"
@@ -768,6 +769,15 @@ void CMilitaryManager::DefaultMakeDefence(int cluster, const AIFloat3& pos)
 	CEconomyManager* em = circuit->GetEconomyManager();
 	const float metalIncome = std::min(em->GetAvgMetalIncome(), em->GetAvgEnergyIncome()) * em->GetEcoFactor();
 	float maxCost = amountFactor * metalIncome;
+	// [THREAT PORC] Exposed (crowded/central) base under threat: cheap porc near base is the most
+	// cost-efficient answer to raiders, and it protects the economy. Budget follows the threat.
+	const CCombatTask::SHomeReserve homeState = CCombatTask::GetHomeReserve(circuit);
+	const bool underThreat = homeState.rebuild || ((homeState.threat > 150.f) && (homeState.army < homeState.threat));
+	const bool threatPorc = underThreat && homeState.exposed
+			&& (pos.SqDistance2D(circuit->GetSetupManager()->GetBasePos()) < SQUARE(1200.f));
+	if (threatPorc) {
+		maxCost = std::max(maxCost, std::min(0.6f * homeState.threat, 1500.f));
+	}
 	CDefenceData::SDefPoint* closestPoint = FindClosestDefPoint(cluster, pos, [maxCost](const CDefenceData::SDefPoint& pnt) {
 		return pnt.cost < maxCost;
 	});
@@ -812,6 +822,7 @@ void CMilitaryManager::DefaultMakeDefence(int cluster, const AIFloat3& pos)
 		}
 	}
 	isPorc |= circuit->GetInflMap()->GetInfluenceAt(pos) < INFL_EPS;
+	isPorc |= threatPorc;  // [THREAT PORC]
 	if (!isPorc) {
 		const float sqPtRange = SQUARE(defence->GetPointRange());
 		for (IBuilderTask* t : builderMgr->GetTasks(IBuilderTask::BuildType::DEFENCE)) {
@@ -869,7 +880,8 @@ void CMilitaryManager::DefaultMakeDefence(int cluster, const AIFloat3& pos)
 			std::pair<AIFloat3*, int>& pose = poses[defDef->IsAttacker() ? ((defDef->GetMaxRange() < 500.f) ? 0 : 1) : 2];
 			const int ind = pose.second++ % 2;
 			IBuilderTask* task = builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::DEFENCE,
-					IBuilderTask::Priority::NORMAL, defDef, pose.first[ind], SQUARE_SIZE * 2, isFirst));
+					threatPorc ? IBuilderTask::Priority::HIGH : IBuilderTask::Priority::NORMAL,  // [PORC PRIO] threat porc first
+					defDef, pose.first[ind], SQUARE_SIZE * 2, isFirst));
 			static_cast<CBDefenceTask*>(task)->SetDefPointId(closestPoint->id);
 			pose.first[ind] += (ind == 0) ? sideDir : -sideDir;
 			CTerrainManager::CorrectPosition(pose.first[ind]);
@@ -1400,6 +1412,52 @@ void CMilitaryManager::UpdateDefenceTasks()
 	/*
 	 * Porc update
 	 */
+	{  // [EARLY RADAR] An exposed (crowded/central) spawn gets one radar at base early (urgent priority, so
+		// builders take it even while the economy is short): vision without sending units out. Rebuilt if lost.
+		const CCombatTask::SHomeReserve hr = CCombatTask::GetHomeReserve(circuit);
+		if (hr.exposed && radarDefs.HasAvail()) {
+			CBuilderManager* bm = circuit->GetBuilderManager();
+			CTerrainManager* tm = circuit->GetTerrainManager();
+			const AIFloat3& homePos = circuit->GetSetupManager()->GetBasePos();
+			const int curFrame = circuit->GetLastFrame();
+			bool haveRadar = false;
+			for (const IBuilderTask* t : bm->GetTasks(IBuilderTask::BuildType::RADAR)) {
+				if (homePos.SqDistance2D(t->GetTaskPos()) < SQUARE(800.f)) {
+					haveRadar = true;
+					break;
+				}
+			}
+			if (!haveRadar) {
+				COOAICallback* clb = circuit->GetCallback();
+				for (int auId : clb->GetFriendlyUnitIdsIn(homePos, 800.f)) {
+					CCircuitDef* fd = circuit->GetCircuitDef(clb->Unit_GetDefId(auId));
+					if ((fd != nullptr) && fd->IsRadar()) {
+						haveRadar = true;
+						break;
+					}
+				}
+			}
+			if (!haveRadar) {
+				CCircuitDef* rd = radarDefs.GetBestDef([curFrame, tm, &homePos](CCircuitDef* cdef, const SSensorExt& data) {
+					return cdef->IsAvailable(curFrame) && (cdef->GetCostM() < 150.f) && tm->CanBeBuiltAt(cdef, homePos);
+				});
+				if (rd != nullptr) {
+					bm->Enqueue(TaskB::Common(IBuilderTask::BuildType::RADAR, IBuilderTask::Priority::NOW, rd, homePos));
+				}
+			}
+		}
+	}
+	{  // [THREAT PORC]
+		const CCombatTask::SHomeReserve homeState = CCombatTask::GetHomeReserve(circuit);
+		const bool underThreat = homeState.rebuild || ((homeState.threat > 150.f) && (homeState.army < homeState.threat));
+		if (underThreat && homeState.exposed && ((circuit->GetLastFrame() / (FRAMES_PER_SEC * 5)) % 2 == 0)) {
+			const int homeIdx = mm->FindNearestCluster(circuit->GetSetupManager()->GetBasePos());
+			if ((homeIdx >= 0) && (mm->IsClusterQueued(homeIdx) || mm->IsClusterFinished(homeIdx))) {
+				MakeDefence(homeIdx);
+				return;
+			}
+		}
+	}
 	decltype(defenceIdx) prevIdx = defenceIdx;
 	while (defenceIdx < clusters.size()) {
 		int index = defenceIdx++;
@@ -1613,7 +1671,6 @@ CEnemyInfo* CMilitaryManager::FindBCombatTarget(CCircuitUnit* unit, const AIFloa
 	if (bestTarget == nullptr) {
 		bestTarget = worstTarget;
 	}
-
 	return bestTarget;
 }
 

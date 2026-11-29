@@ -18,6 +18,9 @@
 #include "task/builder/FactoryTask.h"
 #include "terrain/TerrainManager.h"
 #include "CircuitAI.h"
+#include "task/builder/CombatTask.h"  // [ECO RECOVER]
+#include "map/MapManager.h"  // [ECO RECOVER]
+#include "unit/enemy/EnemyUnit.h"  // [ECO RECOVER]
 #include "util/GameAttribute.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
@@ -1141,11 +1144,35 @@ IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircu
 		if (!mexDefs.empty()) {
 			const CMetalData::Metals& spots = metalMgr->GetSpots();
 			CMap* map = circuit->GetMap();
+			// [ECO RECOVER]
+			const float recoverRadius = CCombatTask::GetEcoRecoverRadius(circuit);
+			const bool recovering = (recoverRadius > 0.f);
+			const AIFloat3 homePos = circuit->GetSetupManager()->GetBasePos();
+			auto isEnemyNear = [this](const AIFloat3& p) {
+				for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+					const CEnemyUnit* e = ekv.second;
+					if (e->IsHidden() || !e->IsInRadarOrLOS()) {
+						continue;
+					}
+					const CCircuitDef* ed = e->GetCircuitDef();
+					if ((ed != nullptr) && !ed->IsAttacker()) {
+						continue;
+					}
+					if (e->GetPos().SqDistance2D(p) < SQUARE(500.f)) {
+						return true;
+					}
+				}
+				return false;
+			};
 			// NOTE: threatmap type is set outside
-			CMetalData::PointPredicate predicate = [this, &spots, map, &mexDefs, terrainMgr, unit, &mexDef](int index) {
+			CMetalData::PointPredicate predicate = [this, &spots, map, &mexDefs, terrainMgr, unit, &mexDef,
+					recovering, recoverRadius, &homePos, &isEnemyNear](int index) {
 				const AIFloat3& pos = spots[index].position;
 				if (IsAllyOpenMexSpot(index) && !terrainMgr->IsZoneAlly(pos)
-					&& terrainMgr->CanReachAtSafe(unit, pos, unit->GetCircuitDef()->GetBuildDistance()))  // hostile environment
+					&& (recovering  // [ECO RECOVER] near base and clear of armed enemies, nearest to base first
+						? ((pos.SqDistance2D(homePos) < SQUARE(recoverRadius)) && !isEnemyNear(pos)
+							&& terrainMgr->CanReachAt(unit, pos, unit->GetCircuitDef()->GetBuildDistance()))
+						: terrainMgr->CanReachAtSafe(unit, pos, unit->GetCircuitDef()->GetBuildDistance())))  // hostile environment
 				{
 					for (CCircuitDef* mDef : mexDefs) {
 						if (terrainMgr->CanBeBuiltAt(mDef, pos)
@@ -1158,7 +1185,7 @@ IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircu
 				}
 				return false;
 			};
-			int index = metalMgr->GetSpotToBuild(position, predicate);
+			int index = metalMgr->GetSpotToBuild(recovering ? homePos : position, predicate);  // [ECO RECOVER]
 			if (index != -1) {
 				const AIFloat3& pos = spots[index].position;
 				task = builderMgr->Enqueue(TaskB::Spot(IBuilderTask::BuildType::MEX,

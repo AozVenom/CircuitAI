@@ -942,10 +942,11 @@ IUnitTask* CBuilderManager::DefaultMakeTask(CCircuitUnit* unit)
 
 	const CCircuitDef* cdef = unit->GetCircuitDef();
 	constexpr float POWER_MOD = 1.5f;
-	if ((cdef->GetPower() > THREAT_MIN)
-		&& (circuit->GetMilitaryManager()->FindBCombatTarget(unit, pos, POWER_MOD, true) != nullptr))
-	{
-		return Enqueue(TaskB::Combat(POWER_MOD));
+	if (cdef->GetPower() > THREAT_MIN) {
+		CEnemyInfo* combatTarget = circuit->GetMilitaryManager()->FindBCombatTarget(unit, pos, POWER_MOD, true);
+		if ((combatTarget != nullptr) && !CCombatTask::IsCommLeashed(circuit, unit, combatTarget)) {  // [COMM LEASH]
+			return Enqueue(TaskB::Combat(POWER_MOD));
+		}
 	}
 
 	const auto it = costQueries.find(unit);
@@ -971,9 +972,7 @@ IUnitTask* CBuilderManager::DefaultMakeTask(CCircuitUnit* unit)
 		const CSetupManager::SCommInfo::SHide* hide = circuit->GetSetupManager()->GetHide(cdef);
 		if (hide != nullptr) {
 			if ((frame < hide->frame) || (GetWorkerCount() <= 2)) {
-				return (hide->sqPeaceTaskRad < 0.f)
-						? MakeBuilderTask(unit, pQuery.get())
-						: MakeCommTask(unit, pQuery.get(), hide->sqPeaceTaskRad);
+				return MakeCommTask(unit, pQuery.get(), (hide->sqPeaceTaskRad < 0.f) ? std::numeric_limits<float>::max() : hide->sqPeaceTaskRad);  // [SAFE RADIUS]
 			}
 			if (circuit->GetInflMap()->GetEnemyInflAt(pos) >= hide->threat) {
 				dangerTime[unit] = frame;
@@ -984,10 +983,12 @@ IUnitTask* CBuilderManager::DefaultMakeTask(CCircuitUnit* unit)
 			{
 				return MakeCommTask(unit, pQuery.get(), hide->sqDangerTaskRad);
 			}
-			return (hide->sqPeaceTaskRad < 0.f)
-					? MakeBuilderTask(unit, pQuery.get())
-					: MakeCommTask(unit, pQuery.get(), hide->sqPeaceTaskRad);
+			return MakeCommTask(unit, pQuery.get(), (hide->sqPeaceTaskRad < 0.f) ? std::numeric_limits<float>::max() : hide->sqPeaceTaskRad);  // [SAFE RADIUS]
 		}
+		return MakeCommTask(unit, pQuery.get(), std::numeric_limits<float>::max());  // [SAFE RADIUS] no hide config
+	}
+	if (cdef->IsRoleComm()) {  // [SAFE RADIUS] no factory left: stay leashed (factory rebuild is exempt)
+		return MakeCommTask(unit, pQuery.get(), std::numeric_limits<float>::max());
 	}
 
 	return unit->IsAttrBase()
@@ -1134,6 +1135,7 @@ IBuilderTask* CBuilderManager::MakeEnergizerTask(CCircuitUnit* unit, const CQuer
 
 IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCostMap* query, float sqMaxBaseRange)
 {
+	sqMaxBaseRange = std::min(sqMaxBaseRange, SQUARE(CCombatTask::GetCommSafeRadius(circuit, unit)));  // [SAFE RADIUS]
 	CThreatMap* threatMap = circuit->GetThreatMap();
 	threatMap->SetThreatType(unit);
 	const IBuilderTask* task = nullptr;
@@ -1188,6 +1190,14 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 			{
 				continue;
 			}
+			// [SAFE RADIUS] only factory jobs may ignore the commander's radius
+			if ((candidate->GetPriority() == IBuilderTask::Priority::NOW)
+				&& (candidate->GetBuildType() != IBuilderTask::BuildType::FACTORY)
+				&& geom::is_valid(candidate->GetPosition())
+				&& (basePos.SqDistance2D(candidate->GetPosition()) > sqMaxBaseRange))
+			{
+				continue;
+			}
 
 			// Check time-distance to target
 			const AIFloat3& bp = candidate->GetPosition();
@@ -1204,6 +1214,7 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 				int index = metalMgr->FindNearestCluster(buildPos);
 				const AIFloat3& testPos = (index < 0) ? buildPos : clusters[index].position;
 				if ((basePos.SqDistance2D(testPos) > sqMaxBaseRange)
+					|| (basePos.SqDistance2D(buildPos) > sqMaxBaseRange)  // [COMM WATCH2] the job itself must be inside too
 					|| !terrainMgr->CanReachAt(unit, buildPos, cdef->GetBuildDistance())  // ensure that path always exists
 					|| (inflMap->GetInfluenceAt(testPos) < -INFL_EPS))  // safety check
 				{
@@ -1261,11 +1272,12 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 	if ((task == nullptr) &&
 		((unit->GetTask()->GetType() != IUnitTask::Type::BUILDER) || (static_cast<IBuilderTask*>(unit->GetTask())->GetBuildType() != IBuilderTask::BuildType::GUARD)))
 	{
-		CCircuitUnit* vip = circuit->GetFactoryManager()->GetClosestFactory(pos);
-		if (vip != nullptr) {
+		// [SAFE RADIUS] idle commander stays home: guard the factory nearest to base if it is inside the radius, else patrol at base
+		CCircuitUnit* vip = circuit->GetFactoryManager()->GetClosestFactory(basePos);
+		if ((vip != nullptr) && (vip->GetPos(circuit->GetLastFrame()).SqDistance2D(basePos) <= sqMaxBaseRange)) {
 			task = EnqueueB(TaskB::Guard(IBuilderTask::Priority::NORMAL, vip, true, FRAMES_PER_SEC * 60));
 		} else {
-			task = EnqueueB(TaskB::Patrol(IBuilderTask::Priority::LOW, pos, FRAMES_PER_SEC * 5));
+			task = EnqueueB(TaskB::Patrol(IBuilderTask::Priority::LOW, basePos, FRAMES_PER_SEC * 5));
 		}
 	}
 

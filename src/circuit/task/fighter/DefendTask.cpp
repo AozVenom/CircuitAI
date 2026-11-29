@@ -20,6 +20,7 @@
 #include "unit/enemy/EnemyUnit.h"
 #include "unit/CircuitUnit.h"
 #include "CircuitAI.h"
+#include "task/builder/CombatTask.h"  // [HOME RESERVE]
 #include "util/Utils.h"
 
 #include "spring/SpringMap.h"
@@ -31,6 +32,46 @@ namespace circuit {
 
 using namespace springai;
 using namespace terrain;
+
+// [HOME RESERVE] Picks which units of this home group stay home: the leader first, then
+// non-raiders, then raiders, until the value at home reaches CCombatTask::GetHomeReserve().target.
+static void SelectHomeReserve(CCircuitAI* circuit, CMilitaryManager* militaryMgr, const IFighterTask* self,
+		const std::set<CCircuitUnit*>& units, CCircuitUnit* leader, std::set<CCircuitUnit*>& keep)
+{
+	const CCombatTask::SHomeReserve r = CCombatTask::GetHomeReserve(circuit);
+
+	float homeCost = 0.f;
+	for (const IFighterTask* t : militaryMgr->GetTasks(IFighterTask::FightType::DEFEND)) {
+		if (t == self) {
+			continue;
+		}
+		for (CCircuitUnit* u : t->GetAssignees()) {
+			homeCost += u->GetCircuitDef()->GetCostM();
+		}
+	}
+	std::vector<CCircuitUnit*> order;
+	if (leader != nullptr) {
+		order.push_back(leader);
+	}
+	for (CCircuitUnit* u : units) {
+		if ((u != leader) && !u->GetCircuitDef()->IsRoleRaider()) {
+			order.push_back(u);
+		}
+	}
+	for (CCircuitUnit* u : units) {
+		if ((u != leader) && u->GetCircuitDef()->IsRoleRaider()) {
+			order.push_back(u);
+		}
+	}
+	for (CCircuitUnit* u : order) {
+		const float cost = u->GetCircuitDef()->GetCostM();
+		if (homeCost + cost * 0.5f > r.target) {  // round to the nearest unit, don't overshoot
+			break;
+		}
+		keep.insert(u);
+		homeCost += cost;
+	}
+}
 
 CDefendTask::CDefendTask(ITaskModule* mgr, const AIFloat3& position,
 						 FightType check, FightType promote, float maxPower, float powerMod)
@@ -107,13 +148,29 @@ void CDefendTask::Update()
 	if (updCount % 32 == 1) {
 		CMilitaryManager* militaryMgr = static_cast<CMilitaryManager*>(manager);
 		if ((attackPower >= maxPower) || !militaryMgr->GetTasks(check).empty()) {
-			IFighterTask* task = militaryMgr->Enqueue(TaskF::Common(promote));
-			decltype(units) tmpUnits = units;
-			for (CCircuitUnit* unit : tmpUnits) {
-				manager->AssignTask(unit, task);
+			std::set<CCircuitUnit*> keep;  // [HOME RESERVE] these stay home in this task
+			SelectHomeReserve(manager->GetCircuit(), militaryMgr, this, units, leader, keep);
+			// [SURVIVAL FIRST] Exposed (crowded/central) spawn: no raiding parties before minute 8 - raiders
+			// stay home as defenders. Scouting is separate (one cheap scout, config "scout") and not affected.
+			if (promote == IFighterTask::FightType::RAID) {
+				const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(manager->GetCircuit());
+				if (hs.exposed && (manager->GetCircuit()->GetLastFrame() < FRAMES_PER_SEC * 60 * 8)) {
+					keep.insert(units.begin(), units.end());
+				}
 			}
-//			manager->DoneTask(this);  // NOTE: RemoveAssignee() will abort task
-			return;
+			if (keep.size() < units.size()) {
+				IFighterTask* task = militaryMgr->Enqueue(TaskF::Common(promote));
+				decltype(units) tmpUnits = units;
+				for (CCircuitUnit* unit : tmpUnits) {
+					if (keep.find(unit) == keep.end()) {
+						manager->AssignTask(unit, task);
+					}
+				}
+			}
+			if (keep.empty()) {
+//				manager->DoneTask(this);  // NOTE: RemoveAssignee() will abort task
+				return;
+			}
 		}
 	}
 

@@ -15,6 +15,7 @@ namespace circuit {
 class CCircuitAI;
 class CThreatMap;
 class CInfluenceMap;
+class COpponentHeatMap;
 
 class CMapManager final {
 public:
@@ -28,6 +29,7 @@ public:
 
 	CThreatMap* GetThreatMap() const { return threatMap; }
 	CInfluenceMap* GetInflMap() const { return inflMap; }
+	COpponentHeatMap* GetHeatMap() const { return heatMap; }
 
 	const CEnemyManager::EnemyUnits& GetHostileUnits() const { return hostileUnits; }
 	const CEnemyManager::EnemyUnits& GetPeaceUnits() const { return peaceUnits; }
@@ -58,6 +60,7 @@ private:
 
 	CThreatMap* threatMap;
 	CInfluenceMap* inflMap;
+	COpponentHeatMap* heatMap;
 
 	CEnemyManager::EnemyUnits hostileUnits;
 	CEnemyManager::EnemyUnits peaceUnits;

@@ -11,6 +11,7 @@
 #include "module/EconomyManager.h"  // FIXME: only for IsFactoryDefAvail
 #include "terrain/TerrainManager.h"
 #include "CircuitAI.h"
+#include "task/builder/CombatTask.h"  // [NO AIR UNDER THREAT]
 #include "util/Utils.h"
 #include "json/json.h"
 
@@ -47,10 +48,20 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 //	CTerrainManager::CorrectPosition(position);
 	if (isPosValid) {
 		CBuilderManager* builderMgr = circuit->GetBuilderManager();
-		predicate = [position, builderMgr, terrainMgr](CCircuitDef* cdef) {
-			return builderMgr->IsBuilderInArea(cdef, position) && terrainMgr->CanBeBuiltAtSafe(cdef, position);
+		predicate = [position, builderMgr, terrainMgr, factoryMgr](CCircuitDef* cdef) {
+			if (!builderMgr->IsBuilderInArea(cdef, position) || !terrainMgr->CanBeBuiltAtSafe(cdef, position)) {
+				return false;
+			}
+			CCircuitDef* reprDef = factoryMgr->GetRepresenter(cdef);
+			if (reprDef == nullptr) {
+				return true;
+			}
+			return terrainMgr->CanBeBuiltAt(reprDef, position);
 		};
 	} else {
+		// FIXME: Make position being valid - a requirement.
+		//        As CBFactoryTask::FindBuildSite may fail
+		//        with terrainMgr->CanBeBuiltAt(reprDef, p) condition.
 		CEconomyManager* economyMgr = circuit->GetEconomyManager();
 		predicate = [economyMgr](CCircuitDef* cdef) {
 			return economyMgr->IsFactoryDefAvail(cdef);
@@ -98,6 +109,16 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 
 	if (availFacs.empty()) {
 		return nullptr;
+	}
+	{  // [NO AIR UNDER THREAT]
+		const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(circuit);
+		if (hs.rebuild || ((hs.threat > 150.f) && (hs.army < hs.threat))) {
+			for (CCircuitDef::Id facId : availFacs) {
+				if (circuit->GetCircuitDef(facId)->GetMobileId() < 0) {
+					percents[facId] *= 0.1f;
+				}
+			}
+		}
 	}
 
 	auto cmp = [this, &percents](const CCircuitDef::Id aId, const CCircuitDef::Id bId) {
