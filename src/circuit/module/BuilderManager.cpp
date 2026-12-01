@@ -1135,6 +1135,7 @@ IBuilderTask* CBuilderManager::MakeEnergizerTask(CCircuitUnit* unit, const CQuer
 
 IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCostMap* query, float sqMaxBaseRange)
 {
+	const float sqFactoryRange = sqMaxBaseRange;  // [SAFE RADIUS] factory jobs keep the original range
 	sqMaxBaseRange = std::min(sqMaxBaseRange, SQUARE(CCombatTask::GetCommSafeRadius(circuit, unit)));  // [SAFE RADIUS]
 	CThreatMap* threatMap = circuit->GetThreatMap();
 	threatMap->SetThreatType(unit);
@@ -1213,8 +1214,9 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 
 				int index = metalMgr->FindNearestCluster(buildPos);
 				const AIFloat3& testPos = (index < 0) ? buildPos : clusters[index].position;
-				if ((basePos.SqDistance2D(testPos) > sqMaxBaseRange)
-					|| (basePos.SqDistance2D(buildPos) > sqMaxBaseRange)  // [COMM WATCH2] the job itself must be inside too
+				const float sqRange = (candidate->GetBuildType() == IBuilderTask::BuildType::FACTORY) ? sqFactoryRange : sqMaxBaseRange;  // [SAFE RADIUS] factory is exempt
+				if ((basePos.SqDistance2D(testPos) > sqRange)
+					|| (basePos.SqDistance2D(buildPos) > sqRange)  // [COMM WATCH2] the job itself must be inside too
 					|| !terrainMgr->CanReachAt(unit, buildPos, cdef->GetBuildDistance())  // ensure that path always exists
 					|| (inflMap->GetInfluenceAt(testPos) < -INFL_EPS))  // safety check
 				{
