@@ -18,6 +18,8 @@
 #include "unit/enemy/EnemyUnit.h"
 #include "unit/CircuitUnit.h"
 #include "CircuitAI.h"
+#include <algorithm>  // [AA LEASH]
+#include <cstdlib>  // [AA LEASH]
 #include "util/Utils.h"
 
 #include "spring/SpringMap.h"
@@ -286,6 +288,9 @@ void CAntiAirTask::FindTarget()
 	float minSqDist = std::numeric_limits<float>::max();
 
 	threatMap->SetThreatType(leader);
+	const bool isLeashed = (getenv("BARB_NO_AA_LEASH") == nullptr);  // [AA LEASH] guard home and the army, no map-wide chases
+	const AIFloat3& basePos = circuit->GetSetupManager()->GetBasePos();
+	const float sqLeash = SQUARE(std::max(circuit->GetMilitaryManager()->GetBaseDefRange() * 1.2f, 1500.f));
 	const CCircuitAI::EnemyInfos& enemies = circuit->GetEnemyInfos();
 	for (auto& kv : enemies) {
 		CEnemyInfo* enemy = kv.second;
@@ -325,6 +330,9 @@ void CAntiAirTask::FindTarget()
 		}
 
 		const float sqDist = pos.SqDistance2D(ePos);
+		if (isLeashed && (ePos.SqDistance2D(basePos) > sqLeash) && (sqDist > SQUARE(900.f))) {  // [AA LEASH]
+			continue;
+		}
 		if (minSqDist > sqDist) {
 			minSqDist = sqDist;
 			bestTarget = enemy;

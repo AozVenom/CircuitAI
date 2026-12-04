@@ -25,6 +25,8 @@
 #include "util/Utils.h"
 
 #include "AISCommands.h"
+#include <cstdio>  // [CLOAK LOG] - REMOVE BEFORE UPSTREAM
+#include <cstdlib>  // [CLOAK TEST] - REMOVE BEFORE UPSTREAM
 
 namespace circuit {
 
@@ -44,6 +46,16 @@ void CRetreatTask::ClearRelease()
 {
 	costQuery = nullptr;
 	IUnitTask::ClearRelease();
+}
+
+// [CLOAK] Cloak only when energy income alone pays for moving cloak and energy is not stalling
+static bool CanAffordCloak(CCircuitAI* circuit, CCircuitDef* cdef)
+{
+	if (getenv("BARB_NO_CLOAK_FIX") != nullptr) {  // [CLOAK TEST] A/B switch - REMOVE BEFORE UPSTREAM
+		return true;
+	}
+	CEconomyManager* economyMgr = circuit->GetEconomyManager();
+	return !economyMgr->IsEnergyStalling() && (cdef->GetCloakCost() <= economyMgr->GetAvgEnergyIncome());
 }
 
 void CRetreatTask::AssignTo(CCircuitUnit* unit)
@@ -82,10 +94,15 @@ void CRetreatTask::AssignTo(CCircuitUnit* unit)
 	unit->SetAllowedToJump(cdef->IsAbleToJump() && !cdef->IsAttrNoJump());
 
 	if (unit->GetCircuitDef()->IsAbleToCloak()) {
-		TRY_UNIT(manager->GetCircuit(), unit,
-			unit->CmdCloak(true);
-			unit->CmdSetFireState(CCircuitDef::FireType::RETURN);
-		)
+		if (CanAffordCloak(circuit, cdef)) {  // [CLOAK]
+			TRY_UNIT(manager->GetCircuit(), unit,
+				unit->CmdCloak(true);
+				unit->CmdSetFireState(CCircuitDef::FireType::RETURN);
+			)
+		} else {
+			fprintf(stderr, "[CLOAK LOG] ai=%d frame=%d skip cloak: cost=%.0f income=%.0f\n", circuit->GetSkirmishAIId(),
+					circuit->GetLastFrame(), cdef->GetCloakCost(), circuit->GetEconomyManager()->GetAvgEnergyIncome());  // [CLOAK LOG] - REMOVE BEFORE UPSTREAM
+		}
 	}
 
 	// Mobile repair
@@ -183,6 +200,14 @@ void CRetreatTask::Update()
 				: healthPerc > 0.98f;
 
 		CCircuitDef* cdef = unit->GetCircuitDef();
+		// [CLOAK] drop cloak once energy can no longer sustain it
+		if (isExecute && cdef->IsAbleToCloak() && unit->GetUnit()->IsCloaked() && !CanAffordCloak(circuit, cdef)) {
+			TRY_UNIT(circuit, unit,
+				unit->CmdCloak(false);
+			)
+			fprintf(stderr, "[CLOAK LOG] ai=%d frame=%d drop cloak: cost=%.0f income=%.0f\n", circuit->GetSkirmishAIId(),
+					frame, cdef->GetCloakCost(), circuit->GetEconomyManager()->GetAvgEnergyIncome());  // [CLOAK LOG] - REMOVE BEFORE UPSTREAM
+		}
 		if (isRepaired && !unit->IsDisarmed(frame)) {
 			Recovered(unit);
 		} else if (unit->IsForceUpdate(frame) || isExecute) {

@@ -11,6 +11,9 @@
 #include "module/EconomyManager.h"
 #include "CircuitAI.h"
 #include "util/Utils.h"
+#include "unit/CircuitWDef.h"  // [DGUN]
+#include <cstdio>  // [DGUN LOG] - REMOVE BEFORE UPSTREAM
+#include <cstdlib>  // [DGUN TEST] - REMOVE BEFORE UPSTREAM
 
 #include "spring/SpringCallback.h"
 #include "spring/SpringMap.h"
@@ -112,6 +115,24 @@ void CDGunAction::Update(CCircuitAI* circuit)
 		}
 	}
 
+	// [DGUN] Keep the economy alive: a shot must leave half of energy storage, unless the target is worth it
+	//        or the shooter is in danger
+	if ((bestTarget != nullptr) && (getenv("BARB_NO_DGUN_FIX") == nullptr)) {  // [DGUN TEST] A/B switch - REMOVE BEFORE UPSTREAM
+		CEconomyManager* economyMgr = circuit->GetEconomyManager();
+		const float shotCost = cdef->GetDGunDef()->GetCostE();
+		const bool isAffordable = !economyMgr->IsEnergyStalling()
+				&& (economyMgr->GetEnergyCur() - shotCost >= 0.5f * economyMgr->GetEnergyStore());
+		const bool isValuable = (bestTarget->GetCircuitDef() != nullptr) && (bestTarget->GetCircuitDef()->GetCostM() >= 200.f);
+		const bool isDanger = (unit->GetHealthPercent() < 0.6f) || (enemies.size() >= 3);  // [DGUN] low health or swarmed
+		if (!isAffordable && !isValuable && !isDanger) {
+			fprintf(stderr, "[DGUN LOG] ai=%d frame=%d skip\n", circuit->GetSkirmishAIId(), frame);  // [DGUN LOG] - REMOVE BEFORE UPSTREAM
+			return;
+		}
+		fprintf(stderr, "[DGUN LOG] ai=%d frame=%d fire afford=%d value=%d danger=%d\n", circuit->GetSkirmishAIId(), frame,
+				(int)isAffordable, (int)isValuable, (int)isDanger);  // [DGUN LOG] - REMOVE BEFORE UPSTREAM
+	} else if (bestTarget != nullptr) {
+		fprintf(stderr, "[DGUN LOG] ai=%d frame=%d fire old\n", circuit->GetSkirmishAIId(), frame);  // [DGUN LOG] - REMOVE BEFORE UPSTREAM
+	}
 	if (bestTarget != nullptr) {
 		unit->ManualFire(bestTarget, frame + FRAMES_PER_SEC * 5);
 		unit->ClearTarget();

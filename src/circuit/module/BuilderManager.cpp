@@ -6,6 +6,9 @@
  */
 
 #include "module/BuilderManager.h"
+#include <cstdio>  // [COMM WORK LOG] - REMOVE BEFORE UPSTREAM
+#include <cstdlib>  // [COMM WORK TEST] - REMOVE BEFORE UPSTREAM
+#include <cstdlib>  // [FIRST FACTORY TEST] - REMOVE BEFORE UPSTREAM
 #include "module/EconomyManager.h"
 #include "module/MilitaryManager.h"
 #include "module/FactoryManager.h"
@@ -1214,7 +1217,10 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 
 				int index = metalMgr->FindNearestCluster(buildPos);
 				const AIFloat3& testPos = (index < 0) ? buildPos : clusters[index].position;
-				const float sqRange = (candidate->GetBuildType() == IBuilderTask::BuildType::FACTORY) ? sqFactoryRange : sqMaxBaseRange;  // [SAFE RADIUS] factory is exempt
+				const float sqRange = ((candidate->GetBuildType() == IBuilderTask::BuildType::FACTORY)  // [FIRST FACTORY] only the first factory is exempt
+						&& (circuit->GetFactoryManager()->GetFactoryCount() == 0)
+						&& (getenv("BARB_NO_FACTORY_EXEMPT") == nullptr))  // [FIRST FACTORY TEST] A/B switch - REMOVE BEFORE UPSTREAM
+						? sqFactoryRange : sqMaxBaseRange;
 				if ((basePos.SqDistance2D(testPos) > sqRange)
 					|| (basePos.SqDistance2D(buildPos) > sqRange)  // [COMM WATCH2] the job itself must be inside too
 					|| !terrainMgr->CanReachAt(unit, buildPos, cdef->GetBuildDistance())  // ensure that path always exists
@@ -1268,6 +1274,47 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 				task = candidate;
 				metric = distCost * weight;
 			}
+		}
+	}
+
+	// [COMM WORK] Past the early game an idle commander keeps working inside its safe radius instead of
+	// patrolling: with resources to spare it helps the biggest construction under way (T2 lab, fusion...),
+	// otherwise it reclaims wrecks and features near base.
+	if ((task == nullptr) && (frame > FRAMES_PER_SEC * 60 * 5) && (circuit->GetFactoryManager()->GetFactoryCount() > 0)
+		&& (getenv("BARB_NO_COMM_WORK") == nullptr))  // [COMM WORK TEST] A/B switch - REMOVE BEFORE UPSTREAM
+	{
+		const IBuilderTask* work = nullptr;
+		if (!isNotReady) {
+			float bestCost = 0.f;
+			for (const std::set<IBuilderTask*>& tasks : buildTasks) {
+				for (const IBuilderTask* candidate : tasks) {
+					if ((candidate->GetBuildType() >= IBuilderTask::BuildType::REPAIR) || (candidate->GetTarget() == nullptr)
+						|| (candidate->GetCostM() <= bestCost) || !candidate->CanAssignTo(unit))
+					{
+						continue;
+					}
+					const AIFloat3& cp = candidate->GetPosition();
+					if (geom::is_valid(cp) && (basePos.SqDistance2D(cp) <= sqMaxBaseRange)
+						&& terrainMgr->CanReachAt(unit, cp, cdef->GetBuildDistance()))
+					{
+						work = candidate;
+						bestCost = candidate->GetCostM();
+					}
+				}
+			}
+		}
+		if (work == nullptr) {
+			IBuilderTask* rt = economyMgr->UpdateReclaimTasks(pos, unit);
+			if ((rt != nullptr) && geom::is_valid(rt->GetPosition()) && (basePos.SqDistance2D(rt->GetPosition()) <= sqMaxBaseRange)
+				&& rt->CanAssignTo(unit))
+			{
+				work = rt;
+			}
+		}
+		if (work != nullptr) {
+			fprintf(stderr, "[COMM WORK LOG] ai=%d frame=%d type=%d costM=%.0f dist=%.0f\n", circuit->GetSkirmishAIId(), frame,
+					(int)work->GetBuildType(), work->GetCostM(), basePos.distance2D(work->GetPosition()));  // [COMM WORK LOG] - REMOVE BEFORE UPSTREAM
+			task = work;
 		}
 	}
 

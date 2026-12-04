@@ -6,6 +6,13 @@
  */
 
 #include "module/MilitaryManager.h"
+#include "task/fighter/ProbeTask.h"  // [SIEGE]
+#include <cstdio>  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+#include <cstdlib>  // [SIEGE TEST] - REMOVE BEFORE UPSTREAM
+#include <map>  // [SIEGE]
+#include <algorithm>  // [SIEGE]
+#include <cmath>  // [SIEGE]
+#include <vector>  // [SIEGE]
 #include "module/BuilderManager.h"
 #include "module/EconomyManager.h"
 #include "module/FactoryManager.h"
@@ -42,6 +49,12 @@
 #include "util/Utils.h"
 #include "util/Profiler.h"
 #include "json/json.h"
+#include <string>  // [FRONT]
+#include <map>  // [FRONT]
+#include <limits>  // [FRONT]
+#include <cstring>  // [FRONT]
+#include <cstdlib>  // [FRONT]
+#include <cstdio>  // [FRONT]
 
 #include "spring/SpringCallback.h"
 #include "spring/SpringMap.h"
@@ -52,7 +65,84 @@
 namespace circuit {
 
 using namespace springai;
+
+// [SIEGE] Estimated positions of long-range attackers shelling the base, per AI
+struct SSiegeSource {
+	AIFloat3 pos;
+	int firstFrame;
+	int lastFrame;
+	int hits;
+	bool spotted;
+	bool radar;
+	bool probed;
+	int radarFrame;
+	bool requested;
+	bool struck;
+	int strikeFrame;
+	int strikeHits;
+	bool strikeChecked;
+	bool strikeRequested;
+};
+static std::map<const CCircuitAI*, std::vector<SSiegeSource>> siegeSources;
+
+void BarbRecordSiegeHit(CCircuitAI* circuit, const AIFloat3& srcPos)
+{
+	std::vector<SSiegeSource>& srcs = siegeSources[circuit];
+	const int frame = circuit->GetLastFrame();
+	for (SSiegeSource& s : srcs) {
+		if (s.pos.SqDistance2D(srcPos) < SQUARE(500.f)) {
+			s.pos = (s.pos * s.hits + srcPos) / (s.hits + 1);
+			s.hits++;
+			s.lastFrame = frame;
+			return;
+		}
+	}
+	srcs.push_back({srcPos, frame, frame, 1, false, false, false, 0, false, false, 0, 0, false, false});
+	fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d new source=(%.0f,%.0f) dist=%.0f\n", circuit->GetSkirmishAIId(), frame,
+			srcPos.x, srcPos.z, srcPos.distance2D(circuit->GetSetupManager()->GetBasePos()));  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+}
 using namespace terrain;
+
+// [AIR FADE] enemy air value from aircraft seen in the last 3 minutes, capped by the engine-side total
+float BarbEnemyAirCost(CCircuitAI* circuit, float total)
+{
+	if (getenv("BARB_NO_AIR_FADE") != nullptr) {
+		return total;
+	}
+	struct SAirCache {
+		int frame = -100000;
+		int logFrame = 0;
+		float cost = 0.f;
+		std::map<int, int> seen;  // enemy id -> last frame in radar or LOS
+	};
+	static std::map<const CCircuitAI*, SAirCache> caches;
+	SAirCache& c = caches[circuit];
+	const int frame = circuit->GetLastFrame();
+	if (frame - c.frame >= FRAMES_PER_SEC * 2) {
+		c.frame = frame;
+		c.cost = 0.f;
+		const CCircuitDef::RoleM airMask = CCircuitDef::GetMask(ROLE_TYPE(AIR));
+		for (auto& kv : circuit->GetEnemyInfos()) {
+			CEnemyInfo* e = kv.second;
+			CCircuitDef* edef = e->GetCircuitDef();
+			if ((edef == nullptr) || !edef->IsEnemyRoleAny(airMask)) {
+				continue;
+			}
+			if (e->IsInRadarOrLOS()) {
+				c.seen[kv.first] = frame;
+			}
+			auto it = c.seen.find(kv.first);
+			if ((it != c.seen.end()) && (frame - it->second < FRAMES_PER_SEC * 180)) {
+				c.cost += e->GetCost();
+			}
+		}
+		if (frame - c.logFrame >= FRAMES_PER_SEC * 60) {  // [AIR LOG] test-only - REMOVE BEFORE UPSTREAM
+			c.logFrame = frame;
+			fprintf(stderr, "[AIR LOG] ai=%d frame=%d total=%.0f recent=%.0f\n", circuit->GetSkirmishAIId(), frame, total, c.cost);
+		}
+	}
+	return std::min(total, c.cost);
+}
 
 CMilitaryManager::CMilitaryManager(CCircuitAI* circuit)
 		: ITaskModule(circuit, new CMilitaryScript(circuit->GetScriptManager(), this))
@@ -1092,7 +1182,84 @@ void CMilitaryManager::FillFrontPos(CCircuitUnit* unit, F3Vec& outPositions)
 	};
 
 	CSetupManager* setupMgr = circuit->GetSetupManager();
-	int index = metalMgr->FindNearestCluster(setupMgr->GetLanePos(), predicate);
+	int index = -1;
+	if (getenv("BARB_NO_FRONT") == nullptr) {  // [FRONT] face the nearest known opponent, not the map centre
+		const AIFloat3& basePos = setupMgr->GetBasePos();
+		float sqFac = std::numeric_limits<float>::max(), sqAny = sqFac;
+		AIFloat3 facPos, anyPos, radarPos;
+		float sqRadar = std::numeric_limits<float>::max();
+		const int nowFrame = circuit->GetLastFrame();
+		static std::map<const CCircuitAI*, std::map<int, std::pair<AIFloat3, int>>> stillBlips;  // [FRONT] radar
+		std::map<int, std::pair<AIFloat3, int>>& still = stillBlips[circuit];
+		for (auto& kv : circuit->GetEnemyInfos()) {
+			CEnemyInfo* e = kv.second;
+			CCircuitDef* edef = e->GetCircuitDef();
+			if ((edef == nullptr) && !e->IsHidden() && e->IsInRadarOrLOS()) {  // [FRONT] radar: a blip that stays put is a building
+				auto it = still.find(kv.first);
+				if ((it == still.end()) || (it->second.first.SqDistance2D(e->GetPos()) > SQUARE(32.f))) {
+					still[kv.first] = std::make_pair(e->GetPos(), nowFrame);
+				} else if (nowFrame - it->second.second >= FRAMES_PER_SEC * 30) {
+					const float sq = e->GetPos().SqDistance2D(basePos);
+					if (sq < sqRadar) {
+						sqRadar = sq;
+						radarPos = e->GetPos();
+					}
+				}
+				continue;
+			}
+			if (e->IsHidden() || (edef == nullptr) || edef->IsMobile()) {
+				continue;
+			}
+			const float sq = e->GetPos().SqDistance2D(basePos);
+			if (sq < sqAny) {
+				sqAny = sq;
+				anyPos = e->GetPos();
+			}
+			const std::string n = edef->GetDef()->GetName();
+			bool isFac = false;
+			for (const char* sfx : {"lab", "vp", "ap", "hp", "sy"}) {
+				const size_t L = strlen(sfx);
+				isFac |= (n.size() > L) && (n.compare(n.size() - L, L, sfx) == 0);
+			}
+			if (isFac && (sq < sqFac)) {
+				sqFac = sq;
+				facPos = e->GetPos();
+			}
+		}
+		const bool hasFac = sqFac < std::numeric_limits<float>::max();
+		const bool hasAny = sqAny < std::numeric_limits<float>::max();
+		const bool hasRadar = sqRadar < std::numeric_limits<float>::max();  // [FRONT] radar
+		if (hasFac || hasAny || hasRadar) {
+			const AIFloat3 enemyBase = hasFac ? facPos : hasAny ? anyPos : radarPos;
+			const AIFloat3 midPos = basePos + (enemyBase - basePos) * 0.5f;
+			const float sqMaxDist = SQUARE(basePos.distance2D(enemyBase) * 0.6f);
+			// contested ground: the cluster nearest the halfway point that the enemy does not hold
+			CMetalData::PointPredicate contested = [inflMap, terrainMgr, area, &clusters, basePos, sqMaxDist](const int idx) {
+				return (inflMap->GetInfluenceAt(clusters[idx].position) > -INFL_EPS)
+					&& (clusters[idx].position.SqDistance2D(basePos) <= sqMaxDist)
+					&& terrainMgr->CanMoveToPos(area, clusters[idx].position);
+			};
+			const bool isStrong = GetArmyCost() >= 1000.f;  // [FRONT] v2: contest only with a real army
+			if (isStrong) {
+				index = metalMgr->FindNearestCluster(midPos, contested);
+			}
+			if (index < 0) {
+				index = metalMgr->FindNearestCluster(midPos, predicate);
+			}
+			static std::map<const CCircuitAI*, int> lastLog;  // [FRONT LOG] test-only - REMOVE BEFORE UPSTREAM
+			const int frame = circuit->GetLastFrame();
+			if ((index >= 0) && (frame - lastLog[circuit] >= FRAMES_PER_SEC * 60)) {
+				lastLog[circuit] = frame;
+				const AIFloat3& fpos = clusters[index].position;
+				fprintf(stderr, "[FRONT LOG] ai=%d frame=%d mode=%s src=%s base=%.0f,%.0f enemy=%.0f,%.0f front=%.0f,%.0f\n",
+						circuit->GetSkirmishAIId(), frame, isStrong ? "contest" : "hold", hasFac ? "factory" : hasAny ? "building" : "radar", basePos.x, basePos.z,
+						enemyBase.x, enemyBase.z, fpos.x, fpos.z);
+			}
+		}
+	}
+	if (index < 0) {
+		index = metalMgr->FindNearestCluster(setupMgr->GetLanePos(), predicate);
+	}
 
 	if (index >= 0) {
 		const CDefenceData::DefPoints& points = defence->GetDefPoints();
@@ -1272,7 +1439,8 @@ float CMilitaryManager::RoleProbability(const CCircuitDef* cdef) const
 	const SRoleInfo& info = roleInfos[cdef->GetMainRole()];
 	float maxProb = 0.f;
 	for (const SRoleInfo::SVsInfo& vs : info.vs) {
-		const float enemyMetal = enemyMgr->GetEnemyCost(vs.role);
+		const float enemyMetal = (vs.role == ROLE_TYPE(AIR))  // [AIR FADE]
+				? BarbEnemyAirCost(circuit, enemyMgr->GetEnemyCost(vs.role)) : enemyMgr->GetEnemyCost(vs.role);
 		const float prob = enemyMetal / (info.cost + 1.f) * vs.importance;
 		if ((prob > maxProb) &&
 			(enemyMetal * vs.ratio >= info.cost * info.factor) &&
@@ -1444,6 +1612,236 @@ void CMilitaryManager::UpdateDefenceTasks()
 				if (rd != nullptr) {
 					bm->Enqueue(TaskB::Common(IBuilderTask::BuildType::RADAR, IBuilderTask::Priority::NOW, rd, homePos));
 				}
+			}
+		}
+	}
+	{  // [SIEGE] keep a radar between base and each active siege source until the shooter is spotted
+		auto it = siegeSources.find(circuit);
+		if (it != siegeSources.end()) {
+			std::vector<SSiegeSource>& srcs = it->second;
+			const int frame = circuit->GetLastFrame();
+			const AIFloat3& homePos = circuit->GetSetupManager()->GetBasePos();
+			for (auto s = srcs.begin(); s != srcs.end(); ) {
+				if (frame - s->lastFrame > FRAMES_PER_SEC * 120) {
+					fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d end source hits=%d spotted=%d radar=%d struck=%d\n", circuit->GetSkirmishAIId(),
+							frame, s->hits, (int)s->spotted, (int)s->radar, (int)s->struck);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+					s = srcs.erase(s);
+					continue;
+				}
+				if (!s->spotted) {
+					for (int eId : circuit->GetCallback()->GetEnemyUnitIdsIn(s->pos, 450.f)) {
+						CEnemyInfo* e = circuit->GetEnemyInfo(eId);
+						if ((e != nullptr) && !e->NotInRadarAndLOS()) {
+							s->spotted = true;
+							fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d spotted after=%.1fs hits=%d probed=%d\n", circuit->GetSkirmishAIId(), frame,
+									(frame - s->firstFrame) / (float)FRAMES_PER_SEC, s->hits, (int)s->probed);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+							break;
+						}
+					}
+				}
+				if (!s->spotted && (s->hits >= 3) && !s->radar && radarDefs.HasAvail()
+					&& (getenv("BARB_NO_SIEGE") == nullptr))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
+				{
+					AIFloat3 dir = s->pos - homePos;
+					const float dist = dir.Length2D();
+					AIFloat3 radarPos = homePos;
+					if (dist > 1.f) {
+						radarPos = homePos + dir / dist * std::min(dist * 0.5f, 900.f);
+					}
+					CBuilderManager* bm = circuit->GetBuilderManager();
+					CTerrainManager* tm = circuit->GetTerrainManager();
+					bool haveRadar = false;
+					for (const IBuilderTask* bt : bm->GetTasks(IBuilderTask::BuildType::RADAR)) {
+						if (radarPos.SqDistance2D(bt->GetTaskPos()) < SQUARE(700.f)) {
+							haveRadar = true;
+							break;
+						}
+					}
+					if (!haveRadar) {
+						COOAICallback* clb = circuit->GetCallback();
+						for (int auId : clb->GetFriendlyUnitIdsIn(radarPos, 700.f)) {
+							CCircuitDef* fd = circuit->GetCircuitDef(clb->Unit_GetDefId(auId));
+							if ((fd != nullptr) && fd->IsRadar()) {
+								haveRadar = true;
+								break;
+							}
+						}
+					}
+					if (!haveRadar) {
+						const int curFrame = frame;
+						CCircuitDef* rd = radarDefs.GetBestDef([curFrame, tm, &radarPos](CCircuitDef* cdef, const SSensorExt& data) {
+							return cdef->IsAvailable(curFrame) && (cdef->GetCostM() < 150.f) && tm->CanBeBuiltAt(cdef, radarPos);
+						});
+						if (rd != nullptr) {
+							bm->Enqueue(TaskB::Common(IBuilderTask::BuildType::RADAR, IBuilderTask::Priority::NOW, rd, radarPos));
+							fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d radar at=(%.0f,%.0f) toward source\n", circuit->GetSkirmishAIId(), frame,
+									radarPos.x, radarPos.z);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+						}
+					}
+					s->radar = true;
+					s->radarFrame = frame;
+				}
+				// [SIEGE] stage 1b: radar up 20 s and still unseen (jammed or out of radar) -> send 2-3 cheap fast home units
+				if (!s->spotted && s->radar && !s->probed && (frame - s->radarFrame > FRAMES_PER_SEC * 20)
+					&& (getenv("BARB_NO_SIEGE") == nullptr))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
+				{
+					std::vector<std::pair<float, CCircuitUnit*>> cands;
+					for (auto& kv : circuit->GetTeamUnits()) {
+						CCircuitUnit* u = kv.second;
+						CCircuitDef* ud = u->GetCircuitDef();
+						if (!ud->IsMobile() || !ud->IsAttacker() || ud->IsRoleComm() || ud->IsRoleBuilder() || ud->IsAbleToFly()
+							|| (ud->GetCostM() > 200.f) || (u->GetTask() == nullptr)
+							|| (u->GetTask()->GetType() != IUnitTask::Type::FIGHTER))
+						{
+							continue;
+						}
+						const IFighterTask::FightType ft = static_cast<IFighterTask*>(u->GetTask())->GetFightType();
+						const float sqHomeDist = u->GetPos(frame).SqDistance2D(homePos);
+						const bool isAtHome = ((ft == IFighterTask::FightType::DEFEND) || (ft == IFighterTask::FightType::RALLY))
+								&& (sqHomeDist <= SQUARE(1500.f));
+						const bool isNearby = ((ft == IFighterTask::FightType::RAID) || (ft == IFighterTask::FightType::ATTACK))
+								&& (sqHomeDist <= SQUARE(2000.f));
+						if (!isAtHome && !isNearby) {
+							continue;
+						}
+						const float score = ud->GetSpeed() / std::sqrt(std::max(ud->GetCostM(), 1.f));
+						cands.push_back(std::make_pair(isAtHome ? score * 2.f : score, u));  // home units preferred
+					}
+					std::sort(cands.begin(), cands.end(), [](const std::pair<float, CCircuitUnit*>& a, const std::pair<float, CCircuitUnit*>& b) {
+						return a.first > b.first;
+					});
+					if (cands.size() >= 2) {
+						s->probed = true;
+						CProbeTask* probe = new CProbeTask(this, s->pos, frame + FRAMES_PER_SEC * 45);
+						fightTasks[static_cast<IFighterTask::FT>(IFighterTask::FightType::SCOUT)].insert(probe);
+						updateTasks.push_back(probe);
+						TaskAdded(probe);
+						const size_t n = std::min<size_t>(3, cands.size());
+						for (size_t i = 0; i < n; ++i) {
+							AssignTask(cands[i].second, probe);
+						}
+						fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d probe sent n=%d\n", circuit->GetSkirmishAIId(), frame, (int)n);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+					} else if (!s->requested) {  // nobody to send: ask the nearest factory once for 2 cheap raiders
+						s->requested = true;
+						CFactoryManager* fm = circuit->GetFactoryManager();
+						CCircuitUnit* fac = fm->GetClosestFactory(homePos);
+						CCircuitDef* rdef = nullptr;
+						if (fac != nullptr) {
+							rdef = fm->GetRoleDef(fac->GetCircuitDef(), ROLE_TYPE(RAIDER));
+							if ((rdef == nullptr) || !rdef->IsAvailable(frame)) {
+								rdef = fm->GetRoleDef(fac->GetCircuitDef(), ROLE_TYPE(SCOUT));
+							}
+						}
+						if ((rdef != nullptr) && rdef->IsAvailable(frame)) {
+							const AIFloat3& facPos = fac->GetPos(frame);
+							for (int i = 0; i < 2; ++i) {
+								fm->Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::FIREPOWER, CRecruitTask::Priority::NOW, rdef, facPos, 64.f));
+							}
+						}
+						fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d probe none available, requested=%d\n", circuit->GetSkirmishAIId(), frame,
+								(int)((rdef != nullptr) && rdef->IsAvailable(frame)));  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+					}
+				}
+				// [SIEGE] stage 2: spotted source (early-mid game) -> squad with >= 1.5x the visible enemy power, heavy leads
+				if (s->struck && !s->strikeChecked && (frame - s->strikeFrame > FRAMES_PER_SEC * 60)) {
+					s->strikeChecked = true;
+					fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d strike result hits60=%d\n", circuit->GetSkirmishAIId(), frame,
+							s->hits - s->strikeHits);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+				}
+				if (s->spotted && !s->struck && (frame < FRAMES_PER_SEC * 60 * 20)
+					&& (getenv("BARB_NO_SIEGE") == nullptr))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
+				{
+					float enemyPower = 0.f;
+					for (int eId : circuit->GetCallback()->GetEnemyUnitIdsIn(s->pos, 500.f)) {
+						CEnemyInfo* e = circuit->GetEnemyInfo(eId);
+						if ((e != nullptr) && !e->NotInRadarAndLOS() && (e->GetCircuitDef() != nullptr)) {
+							enemyPower += e->GetCircuitDef()->GetPower();
+						}
+					}
+					if (enemyPower > 0.f) {
+						std::vector<std::pair<float, CCircuitUnit*>> divers;
+						CCircuitUnit* heavy = nullptr;
+						float heavyScore = 0.f;
+						for (auto& kv : circuit->GetTeamUnits()) {
+							CCircuitUnit* u = kv.second;
+							CCircuitDef* ud = u->GetCircuitDef();
+							if (!ud->IsMobile() || !ud->IsAttacker() || ud->IsRoleComm() || ud->IsRoleBuilder() || ud->IsAbleToFly()
+								|| (u->GetTask() == nullptr) || (u->GetTask()->GetType() != IUnitTask::Type::FIGHTER))
+							{
+								continue;
+							}
+							const IFighterTask::FightType ft = static_cast<IFighterTask*>(u->GetTask())->GetFightType();
+							const float sqHomeDist = u->GetPos(frame).SqDistance2D(homePos);
+							const bool isAtHome = ((ft == IFighterTask::FightType::DEFEND) || (ft == IFighterTask::FightType::RALLY))
+									&& (sqHomeDist <= SQUARE(1500.f));
+							const bool isNearby = ((ft == IFighterTask::FightType::RAID) || (ft == IFighterTask::FightType::ATTACK))
+									&& (sqHomeDist <= SQUARE(2000.f));
+							if (!isAtHome && !isNearby) {
+								continue;
+							}
+							const float homeMod = isAtHome ? 2.f : 1.f;
+							if (ud->IsRoleAssault() || ud->IsRoleRiot() || ud->IsRoleHeavy()) {
+								const float hs = ud->GetHealth() * homeMod;
+								if (hs > heavyScore) {
+									if (heavy != nullptr) {
+										const CCircuitDef* hd = heavy->GetCircuitDef();
+										divers.push_back(std::make_pair(hd->GetSpeed() * std::sqrt(std::max(hd->GetHealth(), 1.f)), heavy));
+									}
+									heavy = u;
+									heavyScore = hs;
+									continue;
+								}
+							}
+							divers.push_back(std::make_pair(ud->GetSpeed() * std::sqrt(std::max(ud->GetHealth(), 1.f)) * homeMod, u));
+						}
+						std::sort(divers.begin(), divers.end(), [](const std::pair<float, CCircuitUnit*>& a, const std::pair<float, CCircuitUnit*>& b) {
+							return a.first > b.first;
+						});
+						const float needPower = enemyPower * 1.5f;
+						float squadPower = (heavy != nullptr) ? heavy->GetCircuitDef()->GetPower() : 0.f;
+						size_t nDivers = 0;
+						while (((squadPower < needPower) || (nDivers + ((heavy != nullptr) ? 1 : 0) < 3)) && (nDivers < divers.size()) && (nDivers + ((heavy != nullptr) ? 1 : 0) < 8)) {
+							squadPower += divers[nDivers].second->GetCircuitDef()->GetPower();
+							++nDivers;
+						}
+						if ((squadPower >= needPower) && (nDivers + ((heavy != nullptr) ? 1 : 0) >= 3)) {  // [SIEGE] squad of 3+
+							s->struck = true;
+							s->strikeFrame = frame;
+							s->strikeHits = s->hits;
+							CProbeTask* strike = new CProbeTask(this, s->pos, frame + FRAMES_PER_SEC * 60, 150.f);
+							fightTasks[static_cast<IFighterTask::FT>(IFighterTask::FightType::SCOUT)].insert(strike);
+							updateTasks.push_back(strike);
+							TaskAdded(strike);
+							if (heavy != nullptr) {
+								AssignTask(heavy, strike);
+							}
+							for (size_t i = 0; i < nDivers; ++i) {
+								if (heavy != nullptr) {
+									strike->Delay(divers[i].second, frame + FRAMES_PER_SEC * 6);
+								}
+								AssignTask(divers[i].second, strike);
+							}
+							fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d strike sent n=%d heavy=%d power=%.0f enemy=%.0f\n", circuit->GetSkirmishAIId(),
+									frame, (int)nDivers + ((heavy != nullptr) ? 1 : 0), (int)(heavy != nullptr), squadPower, enemyPower);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+						} else if (!s->strikeRequested) {  // not enough to win: order raiders once, retry when built
+							s->strikeRequested = true;
+							CFactoryManager* fm = circuit->GetFactoryManager();
+							CCircuitUnit* fac = fm->GetClosestFactory(homePos);
+							CCircuitDef* rdef = (fac != nullptr) ? fm->GetRoleDef(fac->GetCircuitDef(), ROLE_TYPE(RAIDER)) : nullptr;
+							int n = 0;
+							if ((rdef != nullptr) && rdef->IsAvailable(frame) && (rdef->GetPower() > 0.f)) {
+								n = std::min(4, (int)std::ceil((needPower - squadPower) / rdef->GetPower()));
+								const AIFloat3& facPos = fac->GetPos(frame);
+								for (int i = 0; i < n; ++i) {
+									fm->Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::FIREPOWER, CRecruitTask::Priority::NOW, rdef, facPos, 64.f));
+								}
+							}
+							fprintf(stderr, "[SIEGE LOG] ai=%d frame=%d strike short power=%.0f need=%.0f requested=%d\n", circuit->GetSkirmishAIId(),
+									frame, squadPower, needPower, n);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
+						}
+					}
+				}
+				++s;
 			}
 		}
 	}

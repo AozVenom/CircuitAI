@@ -27,6 +27,11 @@
 #include "util/Utils.h"
 #include "util/Profiler.h"
 #include "json/json.h"
+#include "Game.h" // [SCOUT QUOTA]
+#include <cmath>  // [SCOUT QUOTA]
+#include <cstdio>  // [SCOUT QUOTA]
+#include <cstdlib>  // [SCOUT QUOTA]
+#include <map>  // [SCOUT QUOTA]
 
 #include "spring/SpringCallback.h"
 #include "spring/SpringMap.h"
@@ -40,6 +45,55 @@ namespace circuit {
 
 using namespace springai;
 using namespace terrain;
+
+float BarbEnemyAirCost(CCircuitAI* circuit, float total);  // [AIR FADE] MilitaryManager.cpp
+
+// [SCOUT QUOTA] opening scouts are a fixed count, not a share of production (A/B: BARB_NO_SCOUT_QUOTA)
+static std::map<const CCircuitAI*, int> barbScoutsOrdered;
+static bool BarbIsScout(CCircuitDef* bd)
+{
+	return (bd != nullptr) && (bd->GetMainRole() == ROLE_TYPE(SCOUT));
+}
+static int BarbScoutQuota(CCircuitAI* circuit)
+{
+	const int players = std::max(2, circuit->GetGame()->GetTeams() - 1);  // minus Gaia
+	const float area = (float)CTerrainManager::GetTerrainWidth() * CTerrainManager::GetTerrainHeight();
+	return (sqrtf(area / players) >= 2500.f) ? 2 : 1;  // room per player: crowded -> 1 scout, spacious -> 2
+}
+static bool BarbScoutQuotaOn(CCircuitAI* circuit)
+{
+	return (getenv("BARB_NO_SCOUT_QUOTA") == nullptr) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10);
+}
+static bool BarbScoutBlocked(CCircuitAI* circuit, CCircuitDef* bd)
+{
+	return BarbScoutQuotaOn(circuit) && BarbIsScout(bd) && (barbScoutsOrdered[circuit] >= BarbScoutQuota(circuit));
+}
+// [HEAVY CORE] the first 2 combat units are heavies: they anchor the early defence (A/B: BARB_NO_HEAVY_CORE)
+static std::map<const CCircuitAI*, int> barbHeaviesOrdered;
+static bool BarbHeavyCoreWanted(CCircuitAI* circuit)
+{
+	return (getenv("BARB_NO_HEAVY_CORE") == nullptr) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10)
+		&& (barbHeaviesOrdered[circuit] < 2);
+}
+static bool BarbIsHeavyCandidate(CCircuitDef* bd)
+{
+	return bd->IsMobile() && bd->IsAttacker() && !bd->IsAbleToFly() && !bd->IsRoleBuilder() && !bd->IsRoleComm()
+		&& !BarbIsScout(bd) && !bd->IsRoleAA() && !bd->IsRoleArty();
+}
+static void BarbHeavyCount(CCircuitAI* circuit, CCircuitDef* bd)
+{
+	++barbHeaviesOrdered[circuit];
+	fprintf(stderr, "[HEAVY LOG] ai=%d frame=%d heavy=%s n=%d\n", circuit->GetSkirmishAIId(), circuit->GetLastFrame(),
+			bd->GetDef()->GetName(), barbHeaviesOrdered[circuit]);  // test-only - REMOVE BEFORE UPSTREAM
+}
+static void BarbScoutCount(CCircuitAI* circuit, CCircuitDef* bd)
+{
+	if (BarbScoutQuotaOn(circuit) && BarbIsScout(bd)) {
+		++barbScoutsOrdered[circuit];
+		fprintf(stderr, "[SCOUT LOG] ai=%d frame=%d scout=%s n=%d quota=%d\n", circuit->GetSkirmishAIId(), circuit->GetLastFrame(),
+				bd->GetDef()->GetName(), barbScoutsOrdered[circuit], BarbScoutQuota(circuit));  // test-only - REMOVE BEFORE UPSTREAM
+	}
+}
 
 //#define FACTORY_CHOICE 1
 #ifdef FACTORY_CHOICE
@@ -1661,10 +1715,15 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 	CCircuitDef* buildDef = nullptr;
 	bool isResponse = false;
 	std::tie(buildDef, isResponse) = GetLastRequiredDef(it->first, probs, isAvailableDef);
+	if (BarbScoutBlocked(circuit, buildDef)) {  // [SCOUT QUOTA] no repeat batch of scouts past the quota
+		buildDef = nullptr;
+		isResponse = false;
+	}
 	if ((buildDef != nullptr) && isResponse) {
 #ifdef FACTORY_CHOICE
 		circuit->LOG("batch %s", buildDef->GetDef()->GetName());
 #endif
+		BarbScoutCount(circuit, buildDef);  // [SCOUT QUOTA]
 		return {buildDef->GetId(), getPriority(isResponse)};
 	}
 
@@ -1679,6 +1738,15 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 	CMilitaryManager* militaryMgr = circuit->GetMilitaryManager();
 	const float maxCost = std::max(militaryMgr->GetArmyCost(), homeState.threat);  // [THREAT PROD] respond up to the threat
 	float magnitude = 0.f;
+	CCircuitDef* forcedScout = nullptr;  // [SCOUT QUOTA]
+	CCircuitDef* cheapHeavy = nullptr;  // [HEAVY CORE] 1st heavy
+	CCircuitDef* toughHeavy = nullptr;  // [HEAVY CORE] 2nd heavy
+	const bool isHeavyWanted = BarbHeavyCoreWanted(circuit);  // [HEAVY CORE]
+	const SFactoryDef::Tiers& barbTiers = [&]() -> const SFactoryDef::Tiers& {  // [HEAVY CORE] land/water/air mix in use
+		const float enemyAir = BarbEnemyAirCost(circuit, circuit->GetEnemyManager()->GetEnemyCost(ROLE_TYPE(AIR)));  // [AIR FADE]
+		const float allyAA = circuit->GetMilitaryManager()->GetRoleCost(ROLE_TYPE(AA)) * circuit->GetAllyTeam()->GetAliveSize();
+		return (enemyAir > allyAA) ? facDef.airTiers : terrainMgr->IsWaterMap() ? facDef.waterTiers : facDef.landTiers;
+	}();
 	for (unsigned i = 0; i < facDef.buildDefs.size(); ++i) {
 		CCircuitDef* bd = facDef.buildDefs[i];
 		if (!isAvailableDef(bd)) {
@@ -1700,6 +1768,26 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 			continue;
 		}
 
+		if (BarbScoutBlocked(circuit, bd)) {  // [SCOUT QUOTA] quota used: its share goes to the other units
+			continue;
+		}
+		if ((forcedScout == nullptr) && (probs[i] > 0.f) && BarbIsScout(bd) && BarbScoutQuotaOn(circuit)
+			&& (frame < FRAMES_PER_SEC * 60 * 3))
+		{
+			forcedScout = bd;  // [SCOUT QUOTA] opening scouts come first
+		}
+		bool barbUsedHere = false;  // [HEAVY CORE] the mix builds it at some tier
+		for (const auto& kv : barbTiers) {
+			barbUsedHere |= (i < kv.second.size()) && (kv.second[i] >= 0.05f);
+		}
+		if (isHeavyWanted && barbUsedHere && BarbIsHeavyCandidate(bd) && (bd->GetHealth() >= 900.f)) {  // [HEAVY CORE]
+			if ((toughHeavy == nullptr) || (bd->GetHealth() > toughHeavy->GetHealth())) {
+				toughHeavy = bd;  // toughest
+			}
+			if ((cheapHeavy == nullptr) || (bd->GetCostM() < cheapHeavy->GetCostM())) {
+				cheapHeavy = bd;  // cheapest tough unit
+			}
+		}
 		if (probs[i] > 0.f) {
 			// (probs[i] + response_weight) hints preferable buildDef within same role
 			float prob = militaryMgr->RoleProbability(bd) * (probs[i] + reWeight);
@@ -1717,10 +1805,21 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 		}
 	}
 
+	if (forcedScout != nullptr) {  // [SCOUT QUOTA]
+		SetLastRequiredDef(it->first, forcedScout, probs, false);
+		BarbScoutCount(circuit, forcedScout);
+		return {forcedScout->GetId(), getPriority(false)};
+	}
+	CCircuitDef* forcedHeavy = (barbHeaviesOrdered[circuit] == 0) ? cheapHeavy : toughHeavy;  // [HEAVY CORE]
+	if (isHeavyWanted && (forcedHeavy != nullptr)) {  // [HEAVY CORE] after the scout: 2 heavies before the normal mix
+		BarbHeavyCount(circuit, forcedHeavy);
+		return {forcedHeavy->GetId(), getPriority(false)};
+	}
 	if ((buildDef != nullptr) && !isResponse) {
 #ifdef FACTORY_CHOICE
 		circuit->LOG("batch %s", buildDef->GetDef()->GetName());
 #endif
+		BarbScoutCount(circuit, buildDef);  // [SCOUT QUOTA]
 		return {buildDef->GetId(), getPriority(isResponse)};
 	}
 
@@ -1740,6 +1839,7 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 		}
 	}
 
+	BarbScoutCount(circuit, buildDef);  // [SCOUT QUOTA]
 	SetLastRequiredDef(it->first, buildDef, probs, isResponse);
 	if (buildDef != nullptr) {
 #ifdef FACTORY_CHOICE
@@ -1755,7 +1855,7 @@ const std::vector<float>& CFactoryManager::GetFacTierProbs(const SFactoryDef& fa
 	CEconomyManager* economyMgr = circuit->GetEconomyManager();
 	const float metalIncome = std::min(economyMgr->GetAvgMetalIncome(), economyMgr->GetAvgEnergyIncome()) * economyMgr->GetEcoFactor();
 	const bool isWaterMap = circuit->GetTerrainManager()->IsWaterMap();
-	const float enemyTotalAirCost = circuit->GetEnemyManager()->GetEnemyCost(ROLE_TYPE(AIR));
+	const float enemyTotalAirCost = BarbEnemyAirCost(circuit, circuit->GetEnemyManager()->GetEnemyCost(ROLE_TYPE(AIR)));  // [AIR FADE]
 	const float allyAACost = circuit->GetMilitaryManager()->GetRoleCost(ROLE_TYPE(AA)) * circuit->GetAllyTeam()->GetAliveSize();
 	const bool isAir = enemyTotalAirCost > allyAACost;
 	const SFactoryDef::Tiers& tiers = isAir ? facDef.airTiers : isWaterMap ? facDef.waterTiers : facDef.landTiers;

@@ -6,6 +6,9 @@
  */
 
 #include "CircuitAI.h"
+#include <cstdio>  // [COMM DEATH LOG] - REMOVE BEFORE UPSTREAM
+#include <map>  // [RUSH LOG] - REMOVE BEFORE UPSTREAM
+#include <string>  // [RUSH LOG] - REMOVE BEFORE UPSTREAM
 #include "scheduler/Scheduler.h"
 #include "script/ScriptManager.h"
 #include "script/InitScript.h"
@@ -816,6 +819,12 @@ int CCircuitAI::Update(int frame)
 {
 	destroyed.clear();
 	lastFrame = frame;
+	if ((frame > 0) && (frame % (FRAMES_PER_SEC * 60) == 0) && (economyManager != nullptr)) {  // [ECO LOG] test-only - REMOVE BEFORE UPSTREAM
+		LOG("[ECO LOG] ai=%d min=%d income=%.1f cur=%.0f store=%.0f pull=%.1f factories=%d army=%.0f", skirmishAIId,
+				frame / (FRAMES_PER_SEC * 60), economyManager->GetAvgMetalIncome(), economyManager->GetMetalCur(),
+				economyManager->GetMetalStore(), economyManager->GetMetalPull(), factoryManager->GetFactoryCount(),
+				militaryManager->GetArmyCost());
+	}
 	if (isResigned) {
 		Release(RELEASE_RESIGN);
 		NotifyResign();
@@ -1077,6 +1086,17 @@ int CCircuitAI::UnitFinished(CCircuitUnit* unit)
 		return 0;
 	}
 	unit->SetIsFinished();  // TODO: Investigate rezz, plop and capture
+	if (unit->GetCircuitDef()->IsMobile() && unit->GetCircuitDef()->IsAttacker() && !unit->GetCircuitDef()->IsRoleBuilder()
+		&& !unit->GetCircuitDef()->IsRoleComm())  // [BUILD LOG] test-only - REMOVE BEFORE UPSTREAM
+	{
+		fprintf(stderr, "[BUILD LOG] ai=%d frame=%d unit=%s\n", skirmishAIId, lastFrame, unit->GetCircuitDef()->GetDef()->GetName());
+	}
+	if (!unit->GetCircuitDef()->IsMobile() && (factoryManager->GetFactoryDef(unit->GetCircuitDef()) != nullptr)) {  // [FAC LOG] test-only - REMOVE BEFORE UPSTREAM
+		fprintf(stderr, "[FAC LOG] ai=%d frame=%d fac=%s\n", skirmishAIId, lastFrame, unit->GetCircuitDef()->GetDef()->GetName());
+	}
+	if (unit->GetCircuitDef()->GetMainRole() == ROLE_TYPE(SCOUT)) {  // [SCOUT BUILT] test-only - REMOVE BEFORE UPSTREAM
+		fprintf(stderr, "[SCOUT BUILT] ai=%d frame=%d unit=%s\n", skirmishAIId, lastFrame, unit->GetCircuitDef()->GetDef()->GetName());
+	}
 
 	// NOTE: "response" structure and limits are per AI
 	if (isSlave
@@ -1164,6 +1184,8 @@ int CCircuitAI::UnitMoveFailed(CCircuitUnit* unit)
 	return 0;  // signaling: OK
 }
 
+void BarbRecordSiegeHit(CCircuitAI* circuit, const AIFloat3& srcPos);  // [SIEGE] MilitaryManager.cpp
+
 int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int weaponId, AIFloat3 dir)
 {
 	unit->SetDamagedFrame(lastFrame);
@@ -1174,6 +1196,18 @@ int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int we
 			CheckDecoy(attacker, weaponId);
 		} else if ((dir != ZeroVector) && (GetFriendlyUnit(attackerId) == nullptr)) {
 			CreateFakeEnemy(weaponId, unit->GetPos(lastFrame), dir);  // currently only for threatmap
+		}
+		// [SIEGE] long-range hit near home from an unseen or distant attacker: remember the estimated source
+		float wRange = weaponDefs[weaponId].GetRange();
+		const AIFloat3& hitPos = unit->GetPos(lastFrame);
+		if ((wRange >= 600.f) && (hitPos.SqDistance2D(setupManager->GetBasePos()) < SQUARE(1500.f))) {
+			if (attacker != nullptr) {
+				if (attacker->GetPos().SqDistance2D(hitPos) >= SQUARE(600.f)) {
+					BarbRecordSiegeHit(this, attacker->GetPos());
+				}
+			} else if ((dir != ZeroVector) && (GetFriendlyUnit(attackerId) == nullptr)) {
+				BarbRecordSiegeHit(this, CTerrainManager::CorrectPosition(hitPos, dir, wRange));
+			}
 		}
 	}
 
@@ -1186,6 +1220,44 @@ int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int we
 
 int CCircuitAI::UnitDestroyed(CCircuitUnit* unit, CEnemyInfo* attacker)
 {
+	if (unit->GetCircuitDef()->IsRoleComm()) {  // [COMM DEATH LOG] - REMOVE BEFORE UPSTREAM
+		LOG("[COMM DEATH LOG] ai=%d frame=%d distFromBase=%.0f", skirmishAIId, lastFrame,
+				unit->GetPos(lastFrame).distance2D(setupManager->GetBasePos()));  // [COMM DEATH LOG] - REMOVE BEFORE UPSTREAM
+		{  // [RUSH LOG] what killed the commander and what it had - REMOVE BEFORE UPSTREAM
+			const springai::AIFloat3 dpos = unit->GetPos(lastFrame);
+			std::map<std::string, int> foes;
+			float foePower = 0.f;
+			for (int eId : callback->GetEnemyUnitIdsIn(dpos, 900.f)) {
+				CEnemyInfo* e = GetEnemyInfo(eId);
+				if ((e != nullptr) && (e->GetCircuitDef() != nullptr)) {
+					foes[e->GetCircuitDef()->GetDef()->GetName()]++;
+					foePower += e->GetCircuitDef()->GetPower();
+				}
+			}
+			int nearCnt = 0, army = 0;
+			float nearPower = 0.f;
+			for (auto& kv : GetTeamUnits()) {
+				CCircuitDef* d = kv.second->GetCircuitDef();
+				if (!d->IsMobile() || !d->IsAttacker() || d->IsRoleComm() || d->IsRoleBuilder() || (kv.second == unit)) {
+					continue;
+				}
+				++army;
+				if (kv.second->GetPos(lastFrame).SqDistance2D(dpos) < SQUARE(900.f)) {
+					++nearCnt;
+					nearPower += d->GetPower();
+				}
+			}
+			std::string foeList;
+			for (auto& f : foes) {
+				foeList += f.first + "x" + std::to_string(f.second) + ",";
+			}
+			const std::string killer = ((attacker != nullptr) && (attacker->GetCircuitDef() != nullptr))
+					? attacker->GetCircuitDef()->GetDef()->GetName() : std::string("unseen");
+			LOG("[RUSH LOG] ai=%d frame=%d killer=%s foePower=%.0f foes=%s ownNear=%d ownNearPower=%.0f army=%d factories=%d metalIncome=%.1f",
+					skirmishAIId, lastFrame, killer.c_str(), foePower, foeList.empty() ? "none" : foeList.c_str(), nearCnt, nearPower, army,
+					factoryManager->GetFactoryCount(), economyManager->GetAvgMetalIncome());
+		}
+	}
 	destroyed.insert(unit->GetId());
 	for (auto& module : modules) {
 		module->UnitDestroyed(unit, attacker);
