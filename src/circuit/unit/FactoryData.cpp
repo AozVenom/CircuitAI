@@ -109,6 +109,9 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 		} else {
 			importance = sfac.switchImp;
 		}
+		if (!isStart && (cdef->GetMobileId() < 0) && circuit->GetEnemyManager()->IsAirEndgame()) {  // [AIR ENDGAME]
+			importance = std::max(importance, 1.f);
+		}
 		if (importance <= .0f) {
 			continue;
 		}
@@ -168,6 +171,14 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 		return percents[aId] > percents[bId];
 	};
 	std::sort(availFacs.begin(), availFacs.end(), cmp);
+	if (!isStart && circuit->GetEnemyManager()->IsAirEndgame()) {  // [AIR ENDGAME] air plants first, T2 air before T1 air
+		CFactoryManager* fm = circuit->GetFactoryManager();
+		auto rank = [this, circuit, fm](CCircuitDef::Id id) {
+			CCircuitDef* d = circuit->GetCircuitDef(id);
+			return (d->GetMobileId() >= 0) ? 2 : (fm->IsT1Factory(d) && (this->allFactories[id].count > 0)) ? 1 : 0;
+		};
+		std::stable_sort(availFacs.begin(), availFacs.end(), [&rank](CCircuitDef::Id a, CCircuitDef::Id b) { return rank(a) < rank(b); });
+	}
 #if 0
 	for (CCircuitDef::Id facId : availFacs) {
 		circuit->LOG("%s | %f", circuit->GetCircuitDef(facId)->GetDef()->GetName(), percents[facId]);

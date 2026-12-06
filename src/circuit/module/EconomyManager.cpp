@@ -24,6 +24,7 @@
 #include "task/builder/CombatTask.h"  // [ECO RECOVER]
 #include "map/MapManager.h"  // [ECO RECOVER]
 #include "unit/enemy/EnemyUnit.h"  // [ECO RECOVER]
+#include "unit/enemy/EnemyManager.h"  // [AIR ENDGAME]
 #include "util/GameAttribute.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
@@ -2147,10 +2148,20 @@ bool CEconomyManager::CheckAssistRequired(const AIFloat3& position, CCircuitUnit
 				std::vector<AIFloat3> best;
 				const char* bestWhere = "none";
 				const float buildDist = (unit != nullptr) ? unit->GetCircuitDef()->GetBuildDistance() : 0.f;
+				bool waveAirOnly = false;  // [AIR ENDGAME] farms go next to air plants
+				if (circuit->GetEnemyManager()->IsAirEndgame()) {
+					for (const auto& kv : circuit->GetTeamUnits()) {
+						CCircuitDef* d = kv.second->GetCircuitDef();
+						waveAirOnly |= !d->IsMobile() && (factoryMgr->GetFactoryDef(d) != nullptr) && (d->GetMobileId() < 0) && !kv.second->GetUnit()->IsBeingBuilt();
+					}
+				}
 				for (const auto& kv : circuit->GetTeamUnits()) {
 					CCircuitUnit* fac = kv.second;
 					CCircuitDef* fdef = fac->GetCircuitDef();
 					if (fdef->IsMobile() || (factoryMgr->GetFactoryDef(fdef) == nullptr) || fac->GetUnit()->IsBeingBuilt()) {
+						continue;
+					}
+					if (waveAirOnly && (fdef->GetMobileId() >= 0)) {  // [AIR ENDGAME]
 						continue;
 					}
 					const AIFloat3 facPos = fac->GetPos(frame);

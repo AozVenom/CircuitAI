@@ -18,6 +18,16 @@
 #include "util/Utils.h"
 #include "util/Profiler.h"
 #include "json/json.h"
+#include "module/EconomyManager.h"  // [AIR ENDGAME]
+#include "module/FactoryManager.h"
+#include "task/builder/CombatTask.h"
+#include "Log.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
 
 #include "spring/SpringCallback.h"
 #include "spring/SpringMap.h"
@@ -617,6 +627,99 @@ void CEnemyManager::SwapBuffers()
 	minThreatGroupIdx = groupData.minThreatGroupIdx;
 	preMaxThreatGroupIdx = groupData.preMaxThreatGroupIdx;
 	maxThreatGroupIdx = groupData.maxThreatGroupIdx;
+}
+
+// [AIR ENDGAME] test switch helper (same rules as BarbOff in the managers) - REMOVE BEFORE UPSTREAM
+static bool BarbOffEM(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+
+struct SBarbAirEnd { int frame = -100000; bool on = false; bool pause = false; int sinceFrame = 0; int logMin = -1; };
+static std::map<int, SBarbAirEnd> barbAirEnd;
+
+// [AIR ENDGAME] Rich AI, T2, safe home, nearest known enemy far away: the game is in its final phase -> air.
+bool CEnemyManager::IsAirEndgame() const
+{
+	SBarbAirEnd& s = barbAirEnd[circuit->GetSkirmishAIId()];
+	const int frame = circuit->GetLastFrame();
+	if (frame - s.frame < FRAMES_PER_SEC * 10) {
+		return s.on;
+	}
+	s.frame = frame;
+	if ((frame < FRAMES_PER_SEC * 60 * 30) || BarbOffEM(circuit, "BARB_NO_AIR_ENDGAME")) {
+		s.on = s.pause = false;
+		return false;
+	}
+	CFactoryManager* facMgr = circuit->GetFactoryManager();
+	const float income = circuit->GetEconomyManager()->GetAvgMetalIncome();
+	bool hasT2 = false;
+	int airFacs = 0;
+	for (const auto& kv : circuit->GetTeamUnits()) {
+		CCircuitDef* cd = kv.second->GetCircuitDef();
+		if (cd->IsMobile() || (facMgr->GetFactoryDef(cd) == nullptr) || kv.second->GetUnit()->IsBeingBuilt()) {
+			continue;
+		}
+		if (!facMgr->IsT1Factory(cd)) {
+			hasT2 = true;
+		}
+		if (cd->GetMobileId() < 0) {
+			++airFacs;
+		}
+	}
+	const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(circuit);
+	const AIFloat3& base = circuit->GetSetupManager()->GetBasePos();
+	float nearest = std::numeric_limits<float>::max();
+	for (const auto& kv : enemyUnits) {
+		const CEnemyUnit* e = kv.second;
+		const CCircuitDef* cd = e->GetCircuitDef();
+		if (e->IsIgnore() || e->IsDead() || (cd == nullptr) || cd->IsAbleToFly() || (cd->IsMobile() && (cd->GetDefThreat() <= 0.f))) {
+			continue;  // aircraft and harmless mobiles (scouts) don't count; remembered buildings do
+		}
+		nearest = std::min(nearest, base.distance2D(e->GetPos()));
+	}
+	const float w = circuit->GetMap()->GetWidth() * SQUARE_SIZE;
+	const float h = circuit->GetMap()->GetHeight() * SQUARE_SIZE;
+	const float diag = std::sqrt(w * w + h * h);
+	const bool safe = !hs.rebuild && ((hs.threat < 150.f) || (hs.threat < 0.5f * hs.army));
+	const bool was = s.on;
+	if (!s.on) {
+		s.on = hasT2 && (income >= 150.f) && safe && (nearest > 0.30f * diag);
+	} else {
+		s.on = hasT2 && (income >= 100.f) && !hs.rebuild && (hs.threat < hs.army + 150.f) && (nearest > 0.20f * diag);
+	}
+	s.pause = s.on && (airFacs > 0);
+	const int min = frame / (FRAMES_PER_SEC * 60);
+	if ((s.on != was) || (s.on && (min % 4 == 0) && (min != s.logMin))) {
+		s.logMin = min;
+		if (s.on && !was) {
+			s.sinceFrame = frame;
+		}
+		circuit->LOG("[AIR ENDGAME LOG] ai=%d min=%d %s income=%.0f nearest=%.0f diag=%.0f t2=%d airFacs=%d homeThreat=%.0f army=%.0f aa=%.0f",
+				circuit->GetSkirmishAIId(), min, (s.on != was) ? (s.on ? "ON" : "OFF") : "still-on", income,
+				(nearest > 1e30f) ? -1.f : nearest, diag, hasT2 ? 1 : 0, airFacs, hs.threat, hs.army,
+				GetEnemyThreat(ROLE_TYPE(AA)));  // test-only
+	}
+	return s.on;
+}
+
+bool CEnemyManager::IsAirEndgamePause() const
+{
+	return IsAirEndgame() && barbAirEnd[circuit->GetSkirmishAIId()].pause;
+}
+
+// [AIR ENDGAME] unchanged before the endgame; in the endgame air is used whatever the enemy anti-air
+bool CEnemyManager::IsAirValid() const
+{
+	return (GetEnemyThreat(ROLE_TYPE(AA)) <= maxAAThreat) || IsAirEndgame();
 }
 
 } // namespace circuit

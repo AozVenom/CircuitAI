@@ -14,6 +14,7 @@
 #include "script/FactoryScript.h"
 #include "setup/SetupManager.h"
 #include "task/builder/CombatTask.h"  // [THREAT PROD]
+#include "unit/enemy/EnemyManager.h"  // [AIR ENDGAME]
 #include "terrain/TerrainManager.h"
 #include "task/NilTask.h"
 #include "task/IdleTask.h"
@@ -1556,6 +1557,9 @@ IUnitTask* CFactoryManager::DefaultMakeTask(CCircuitUnit* unit)
 
 IUnitTask* CFactoryManager::CreateFactoryTask(CCircuitUnit* unit)
 {
+	if ((unit->GetCircuitDef()->GetMobileId() >= 0) && circuit->GetEnemyManager()->IsAirEndgamePause()) {  // [AIR ENDGAME]
+		return Enqueue(TaskS::Wait(false, FRAMES_PER_SEC * 10));  // ground factory waits while air plants take the metal
+	}
 	if (unit->GetCircuitDef()->GetMobileId() < 0) {
 		if (circuit->GetEnemyManager()->IsAirValid()) {
 			if (validAir.find(unit) == validAir.end()) {
@@ -1757,6 +1761,52 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 #ifdef FACTORY_CHOICE
 	circuit->LOG("---- FACTORY AI = %i | %s | %s | tier%i ----", circuit->GetSkirmishAIId(), builder->GetCircuitDef()->GetDef()->GetName(), unitTypeDbg.c_str(), tierDbg);
 #endif
+	if ((builder->GetCircuitDef()->GetMobileId() < 0) && circuit->GetEnemyManager()->IsAirEndgame()) {  // [AIR ENDGAME] air plant mix
+		int nCon = 0, nFighter = 0, nBomber = 0, nScout = 0, nOther = 0;
+		for (const auto& kv : circuit->GetTeamUnits()) {
+			const CCircuitDef* cd = kv.second->GetCircuitDef();
+			if (!cd->IsAbleToFly()) {
+				continue;
+			}
+			if (cd->IsBuilder()) { ++nCon; } else if (cd->IsRoleScout()) { ++nScout; } else if (cd->IsRoleAA()) { ++nFighter; }
+			else if (cd->IsRoleBomber()) { ++nBomber; } else { ++nOther; }
+		}
+		const int fighterTarget = std::max(6, std::min(40, (int)(economyMgr->GetAvgMetalIncome() / 10.f)));
+		std::vector<std::pair<CCircuitDef*, float>> picks;
+		float total = 0.f;
+		for (CCircuitDef* bd : facDef.buildDefs) {
+			if (!bd->IsAvailable(frame) || !terrainMgr->CanBeBuiltAt(bd, pos, range) || bd->IsRoleTrans()) {
+				continue;
+			}
+			float wgt;
+			if (bd->IsBuilder()) { wgt = (nCon < 4) ? 3.f : 0.f; }
+			else if (bd->IsRoleScout()) { wgt = (nScout < 2) ? 0.6f : 0.f; }
+			else if (bd->IsRoleAA()) { wgt = (nFighter < fighterTarget) ? 3.f : 0.6f; }
+			else if (bd->IsRoleBomber()) { wgt = (nFighter * 2 >= fighterTarget) ? 3.f : 0.4f; }
+			else { wgt = 0.3f; }
+			if (wgt > 0.f) {
+				picks.push_back(std::make_pair(bd, wgt));
+				total += wgt;
+			}
+		}
+		static std::map<int, int> mixLog;  // test-only
+		int& lm = mixLog[circuit->GetSkirmishAIId()];
+		if (frame / (FRAMES_PER_SEC * 120) != lm) {
+			lm = frame / (FRAMES_PER_SEC * 120);
+			circuit->LOG("[AIR MIX LOG] ai=%d min=%d aircons=%d fighters=%d (target %d) bombers=%d scouts=%d other=%d",
+					circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60), nCon, nFighter, fighterTarget, nBomber, nScout, nOther);
+		}
+		if (total > 0.f) {
+			float dice = (float)rand() / RAND_MAX * total;
+			for (auto& pr : picks) {
+				dice -= pr.second;
+				if (dice < 0.f) {
+					return {pr.first->GetId(), CRecruitTask::Priority::NORMAL};
+				}
+			}
+			return {picks.back().first->GetId(), CRecruitTask::Priority::NORMAL};
+		}
+	}
 	CCircuitDef* buildDef = nullptr;
 	bool isResponse = false;
 	std::tie(buildDef, isResponse) = GetLastRequiredDef(it->first, probs, isAvailableDef);

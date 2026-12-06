@@ -28,6 +28,7 @@
 #include "task/RetreatTask.h"
 #include "task/builder/DefenceTask.h"
 #include "task/builder/CombatTask.h"  // [THREAT PORC]
+#include "unit/enemy/EnemyManager.h"  // [AIR ENDGAME]
 #include "task/fighter/RallyTask.h"
 #include "task/fighter/GuardTask.h"
 #include "task/fighter/DefendTask.h"
@@ -1549,7 +1550,9 @@ static void BarbAaHome(CCircuitAI* circuit)
 	if (ecoMgr->IsEnergyStalling()) {
 		return;
 	}
-	const int target = std::min(10, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 20.f));
+	const bool isAirEnd = circuit->GetEnemyManager()->IsAirEndgame();  // [AA HOME T2] more AA, incl. long range, in the endgame
+	const int target = isAirEnd ? std::min(24, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 15.f))
+	                            : std::min(10, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 20.f));
 	int have = 0;
 	std::vector<AIFloat3> anchors = {circuit->GetSetupManager()->GetBasePos()};
 	for (const auto& kv : circuit->GetTeamUnits()) {
@@ -1577,7 +1580,24 @@ static void BarbAaHome(CCircuitAI* circuit)
 	CTerrainManager::CorrectPosition(pos);
 	static const char* prefs[] = {"armflak", "corflak", "armcir", "cormadsam", "armrl", "corrl"};
 	CCircuitDef* aaDef = nullptr;
+	if (isAirEnd && (have % 4 == 3)) {  // [AA HOME T2] every 4th: long-range AA at the base core
+		AIFloat3 core = anchors[0];
+		core.x += 120.f * cosf(ang);
+		core.z += 120.f * sinf(ang);
+		CTerrainManager::CorrectPosition(core);
+		for (const char* name : {"armmercury", "corscreamer"}) {
+			CCircuitDef* cdef = circuit->GetCircuitDef(name);
+			if ((cdef != nullptr) && cdef->IsAvailable(frame) && builderMgr->IsBuilderInArea(cdef, core)) {
+				aaDef = cdef;
+				pos = core;
+				break;
+			}
+		}
+	}
 	for (const char* name : prefs) {
+		if (aaDef != nullptr) {  // [AA HOME T2] long-range AA already picked
+			break;
+		}
 		CCircuitDef* cdef = circuit->GetCircuitDef(name);
 		if ((cdef != nullptr) && cdef->IsAvailable(frame) && builderMgr->IsBuilderInArea(cdef, pos)) {
 			aaDef = cdef;

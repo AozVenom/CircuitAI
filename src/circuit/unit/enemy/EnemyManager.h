@@ -92,7 +92,9 @@ public:
  float GetMobileThreatByAlly(int allyTeam) const { auto it = mobileThreatByAlly.find(allyTeam); return (it == mobileThreatByAlly.end()) ? 0.f : it->second; }
  float GetStaticThreatByAlly(int allyTeam) const { auto it = staticThreatByAlly.find(allyTeam); return (it == staticThreatByAlly.end()) ? 0.f : it->second; }
  float GetEnemyThreatByAlly(int allyTeam) const { return GetMobileThreatByAlly(allyTeam) + GetStaticThreatByAlly(allyTeam); }
-	bool IsAirValid() const { return GetEnemyThreat(ROLE_TYPE(AA)) <= maxAAThreat; }
+	bool IsAirValid() const;  // [AIR ENDGAME] was inline: enemy AA threat <= maxAAThreat
+	bool IsAirEndgame() const;  // [AIR ENDGAME] rich, T2, safe, nearest enemy far: switch production to air
+	bool IsAirEndgamePause() const;  // [AIR ENDGAME] ...and an air plant stands: pause ground factories
 
 	const std::vector<SEnemyGroup>& GetEnemyGroups() const { return enemyGroups; }
 	const springai::AIFloat3& GetEnemyPos() const { return enemyPos; }
