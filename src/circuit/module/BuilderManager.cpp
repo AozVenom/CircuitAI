@@ -49,6 +49,8 @@
 #include "task/builder/CombatTask.h"
 #include "task/builder/BuildChain.h"
 #include "CircuitAI.h"
+#include <cstring>  // [PER-AI SWITCH]
+#include <string>  // [PER-AI SWITCH]
 #include "util/Utils.h"
 #include "util/Profiler.h"
 #include "json/json.h"
@@ -58,6 +60,20 @@
 #include "Log.h"
 
 namespace circuit {
+
+// [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
+static bool BarbOff(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
 
 using namespace springai;
 
@@ -1219,7 +1235,7 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 				const AIFloat3& testPos = (index < 0) ? buildPos : clusters[index].position;
 				const float sqRange = ((candidate->GetBuildType() == IBuilderTask::BuildType::FACTORY)  // [FIRST FACTORY] only the first factory is exempt
 						&& (circuit->GetFactoryManager()->GetFactoryCount() == 0)
-						&& (getenv("BARB_NO_FACTORY_EXEMPT") == nullptr))  // [FIRST FACTORY TEST] A/B switch - REMOVE BEFORE UPSTREAM
+						&& (!BarbOff(circuit, "BARB_NO_FACTORY_EXEMPT")))  // [FIRST FACTORY TEST] A/B switch - REMOVE BEFORE UPSTREAM
 						? sqFactoryRange : sqMaxBaseRange;
 				if ((basePos.SqDistance2D(testPos) > sqRange)
 					|| (basePos.SqDistance2D(buildPos) > sqRange)  // [COMM WATCH2] the job itself must be inside too
@@ -1281,7 +1297,7 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 	// patrolling: with resources to spare it helps the biggest construction under way (T2 lab, fusion...),
 	// otherwise it reclaims wrecks and features near base.
 	if ((task == nullptr) && (frame > FRAMES_PER_SEC * 60 * 5) && (circuit->GetFactoryManager()->GetFactoryCount() > 0)
-		&& (getenv("BARB_NO_COMM_WORK") == nullptr))  // [COMM WORK TEST] A/B switch - REMOVE BEFORE UPSTREAM
+		&& (!BarbOff(circuit, "BARB_NO_COMM_WORK")))  // [COMM WORK TEST] A/B switch - REMOVE BEFORE UPSTREAM
 	{
 		const IBuilderTask* work = nullptr;
 		if (!isNotReady) {
@@ -1346,6 +1362,27 @@ IBuilderTask* CBuilderManager::MakeBuilderTask(CCircuitUnit* unit, const CQueryC
 	task = economyMgr->CheckMobileAssistRequired(pos, unit);
 	if (task != nullptr) {
 		return const_cast<IBuilderTask*>(task);
+	}
+
+	// [REZ FIRST] a unit that can resurrect but not build looks for the nearest safe wreck before anything else
+	if (unit->GetCircuitDef()->IsAbleToResurrect() && !unit->GetCircuitDef()->IsBuilder()
+		&& (!BarbOff(circuit, "BARB_NO_REZ_FIRST")))  // A/B switch - REMOVE BEFORE UPSTREAM
+	{
+		IBuilderTask* rezTask = economyMgr->UpdateReclaimTasks(pos, unit);  // near only: bounded travel and CPU
+		static std::map<int, std::pair<int, int>> rezLog;  // [REZ LOG] ai -> (picked, last minute) test-only
+		std::pair<int, int>& rl = rezLog[circuit->GetSkirmishAIId()];
+		if ((rezTask != nullptr) && (rezTask->GetBuildType() == IBuilderTask::BuildType::RESURRECT) && rezTask->CanAssignTo(unit)) {
+			++rl.first;
+			task = rezTask;
+		}
+		if (frame / (FRAMES_PER_SEC * 60) != rl.second) {
+			rl.second = frame / (FRAMES_PER_SEC * 60);
+			circuit->LOG("[REZ LOG] ai=%d min=%d picked=%d rezTasks=%d", circuit->GetSkirmishAIId(), rl.second, rl.first,
+					(int)GetTasks(IBuilderTask::BuildType::RESURRECT).size());
+		}
+		if (task != nullptr) {
+			return const_cast<IBuilderTask*>(task);
+		}
 	}
 
 	// FIXME: MakeEconomyTasks doesn't check CanAssignTo() and may create task irrelevant for unit

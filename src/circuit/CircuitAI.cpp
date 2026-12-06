@@ -819,11 +819,45 @@ int CCircuitAI::Update(int frame)
 {
 	destroyed.clear();
 	lastFrame = frame;
+	static bool barbDefsLogged = false;  // [DEFS LOG] exact unit id -> name list once per game - REMOVE BEFORE UPSTREAM
+	if (!barbDefsLogged && (frame > 0)) {
+		barbDefsLogged = true;
+		std::string line;
+		int n = 0;
+		for (CCircuitDef& cdef : defsById) {
+			if (cdef.GetDef() == nullptr) {
+				continue;
+			}
+			line += " " + std::to_string(cdef.GetId()) + "=" + cdef.GetDef()->GetName();
+			if (++n % 40 == 0) {
+				LOG("[DEFS LOG]%s", line.c_str());
+				line.clear();
+			}
+		}
+		if (!line.empty()) {
+			LOG("[DEFS LOG]%s", line.c_str());
+		}
+	}
 	if ((frame > 0) && (frame % (FRAMES_PER_SEC * 60) == 0) && (economyManager != nullptr)) {  // [ECO LOG] test-only - REMOVE BEFORE UPSTREAM
 		LOG("[ECO LOG] ai=%d min=%d income=%.1f cur=%.0f store=%.0f pull=%.1f factories=%d army=%.0f", skirmishAIId,
 				frame / (FRAMES_PER_SEC * 60), economyManager->GetAvgMetalIncome(), economyManager->GetMetalCur(),
 				economyManager->GetMetalStore(), economyManager->GetMetalPull(), factoryManager->GetFactoryCount(),
 				militaryManager->GetArmyCost());
+		LOG("[ECO2 LOG] ai=%d min=%d eIncome=%.0f eCur=%.0f eStore=%.0f eFull=%d mFull=%d convTasks=%d rezTasks=%d reclTasks=%d workers=%d guards=%d",
+				skirmishAIId, frame / (FRAMES_PER_SEC * 60), economyManager->GetAvgEnergyIncome(), economyManager->GetEnergyCur(),
+				economyManager->GetEnergyStore(), (int)economyManager->IsEnergyFull(), (int)economyManager->IsMetalFull(),
+				(int)builderManager->GetTasks(IBuilderTask::BuildType::CONVERT).size(),
+				(int)builderManager->GetTasks(IBuilderTask::BuildType::RESURRECT).size(),
+				(int)builderManager->GetTasks(IBuilderTask::BuildType::RECLAIM).size(),
+				(int)builderManager->GetWorkerCount(), (int)militaryManager->GetGuardTaskNum());  // [ECO2 LOG] test-only
+		int nanos = 0;  // [BP LOG] test-only - REMOVE BEFORE UPSTREAM
+		for (auto& kv : teamUnits) {
+			if (kv.second->GetCircuitDef()->IsAssist()) {
+				++nanos;
+			}
+		}
+		LOG("[BP LOG] ai=%d min=%d nanos=%d mobileBP=%.0f", skirmishAIId, frame / (FRAMES_PER_SEC * 60), nanos,
+				builderManager->GetBuildPower());
 	}
 	if (isResigned) {
 		Release(RELEASE_RESIGN);
@@ -1092,7 +1126,8 @@ int CCircuitAI::UnitFinished(CCircuitUnit* unit)
 		fprintf(stderr, "[BUILD LOG] ai=%d frame=%d unit=%s\n", skirmishAIId, lastFrame, unit->GetCircuitDef()->GetDef()->GetName());
 	}
 	if (!unit->GetCircuitDef()->IsMobile() && (factoryManager->GetFactoryDef(unit->GetCircuitDef()) != nullptr)) {  // [FAC LOG] test-only - REMOVE BEFORE UPSTREAM
-		fprintf(stderr, "[FAC LOG] ai=%d frame=%d fac=%s\n", skirmishAIId, lastFrame, unit->GetCircuitDef()->GetDef()->GetName());
+		LOG("[FAC LOG] ai=%d time=%d:%02d frame=%d fac=%s factories=%d", skirmishAIId, lastFrame / (FRAMES_PER_SEC * 60),
+				(lastFrame / FRAMES_PER_SEC) % 60, lastFrame, unit->GetCircuitDef()->GetDef()->GetName(), factoryManager->GetFactoryCount());
 	}
 	if (unit->GetCircuitDef()->GetMainRole() == ROLE_TYPE(SCOUT)) {  // [SCOUT BUILT] test-only - REMOVE BEFORE UPSTREAM
 		fprintf(stderr, "[SCOUT BUILT] ai=%d frame=%d unit=%s\n", skirmishAIId, lastFrame, unit->GetCircuitDef()->GetDef()->GetName());

@@ -23,6 +23,8 @@
 #include "task/static/PatrolTask.h"
 #include "unit/FactoryData.h"
 #include "CircuitAI.h"
+#include <cstring>  // [PER-AI SWITCH]
+#include <string>  // [PER-AI SWITCH]
 #include "util/GameAttribute.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
@@ -43,10 +45,25 @@
 
 namespace circuit {
 
+// [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
+static bool BarbOff(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+
 using namespace springai;
 using namespace terrain;
 
 float BarbEnemyAirCost(CCircuitAI* circuit, float total);  // [AIR FADE] MilitaryManager.cpp
+bool BarbBpShort(CCircuitAI* circuit, int queued);  // [BP TARGET] EconomyManager.cpp
 
 // [SCOUT QUOTA] opening scouts are a fixed count, not a share of production (A/B: BARB_NO_SCOUT_QUOTA)
 static std::map<const CCircuitAI*, int> barbScoutsOrdered;
@@ -62,7 +79,7 @@ static int BarbScoutQuota(CCircuitAI* circuit)
 }
 static bool BarbScoutQuotaOn(CCircuitAI* circuit)
 {
-	return (getenv("BARB_NO_SCOUT_QUOTA") == nullptr) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10);
+	return (!BarbOff(circuit, "BARB_NO_SCOUT_QUOTA")) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10);
 }
 static bool BarbScoutBlocked(CCircuitAI* circuit, CCircuitDef* bd)
 {
@@ -72,7 +89,7 @@ static bool BarbScoutBlocked(CCircuitAI* circuit, CCircuitDef* bd)
 static std::map<const CCircuitAI*, int> barbHeaviesOrdered;
 static bool BarbHeavyCoreWanted(CCircuitAI* circuit)
 {
-	return (getenv("BARB_NO_HEAVY_CORE") == nullptr) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10)
+	return (!BarbOff(circuit, "BARB_NO_HEAVY_CORE")) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10)
 		&& (barbHeaviesOrdered[circuit] < 2);
 }
 static bool BarbIsHeavyCandidate(CCircuitDef* bd)
@@ -939,6 +956,31 @@ bool CFactoryManager::IsSwitchTime()
 	if (!isSwitchTime) {
 		isSwitchTime = static_cast<CFactoryScript*>(script)->IsSwitchTime(lastSwitchFrame);
 	}
+	const int frame = circuit->GetLastFrame();
+	if (!isSwitchTime && (frame >= FRAMES_PER_SEC * 300) && !factories.empty()
+		&& !BarbOff(circuit, "BARB_NO_TECH_EARLY"))  // [TECH EARLY] first T2 lab when safe and affordable
+	{
+		bool allT1 = true;
+		for (const SFactory& fac : factories) {
+			if (!IsT1Factory(fac.unit->GetCircuitDef())) {
+				allT1 = false;
+				break;
+			}
+		}
+		if (allT1) {
+			CEconomyManager* ecoMgr = circuit->GetEconomyManager();
+			const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(circuit);
+			const bool isSafe = !hs.rebuild && ((hs.threat < 150.f) || (hs.threat < 0.5f * hs.army));
+			const float mInc = ecoMgr->GetAvgMetalIncome();
+			const float eInc = ecoMgr->GetAvgEnergyIncome();
+			if (isSafe && (mInc >= 15.f) && (eInc >= 250.f)) {
+				isSwitchTime = true;
+				circuit->LOG("[TECH LOG] ai=%d time=%d:%02d early T2 switch: mIncome=%.1f eIncome=%.0f mCur=%.0f threat=%.0f army=%.0f",
+						circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60), (frame / FRAMES_PER_SEC) % 60,
+						mInc, eInc, ecoMgr->GetMetalCur(), hs.threat, hs.army);  // test-only
+			}
+		}
+	}
 	return isSwitchTime;
 }
 
@@ -951,6 +993,9 @@ CCircuitUnit* CFactoryManager::NeedUpgrade(unsigned int nanoQueued)
 {
 	const int frame = circuit->GetLastFrame();
 	unsigned facSize = factories.size();
+	CEconomyManager* ecoMgr = circuit->GetEconomyManager();
+	const float capMul = ((circuit->GetLastFrame() > FRAMES_PER_SEC * 300) && (ecoMgr->GetMetalCur() > ecoMgr->GetMetalStore() * 0.5f) && (ecoMgr->GetMetalCur() > 600.f) && (!BarbOff(circuit, "BARB_NO_BP_SURPLUS"))) ? 2.f : 1.f;  // [BP SURPLUS]
+	const bool isBpShort = BarbBpShort(circuit, nanoQueued);  // [BP TARGET] cap lifted while below the income-based target
 	for (auto itF = factories.rbegin(); itF != factories.rend(); ++itF) {
 		SFactory& fac = *itF;
 
@@ -960,7 +1005,7 @@ CCircuitUnit* CFactoryManager::NeedUpgrade(unsigned int nanoQueued)
 
 			for (CCircuitDef* cdef : facDef.buildDefs) {
 				if (cdef->IsAvailable(frame)) {
-					if (fac.nanoSize + nanoQueued < facSize * fac.weight) {
+					if ((fac.nanoSize + nanoQueued < facSize * fac.weight * capMul) || isBpShort) {  // [BP SURPLUS] was facSize * fac.weight
 						return fac.unit;
 					} else {
 						break;

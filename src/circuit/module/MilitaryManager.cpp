@@ -45,6 +45,8 @@
 #include "terrain/path/QueryPathMulti.h"
 #include "unit/enemy/EnemyUnit.h"
 #include "CircuitAI.h"
+#include <cstring>  // [PER-AI SWITCH]
+#include <string>  // [PER-AI SWITCH]
 #include "util/GameAttribute.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
@@ -63,6 +65,20 @@
 #include "Log.h"
 
 namespace circuit {
+
+// [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
+static bool BarbOff(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
 
 using namespace springai;
 
@@ -106,7 +122,7 @@ using namespace terrain;
 // [AIR FADE] enemy air value from aircraft seen in the last 3 minutes, capped by the engine-side total
 float BarbEnemyAirCost(CCircuitAI* circuit, float total)
 {
-	if (getenv("BARB_NO_AIR_FADE") != nullptr) {
+	if (BarbOff(circuit, "BARB_NO_AIR_FADE")) {
 		return total;
 	}
 	struct SAirCache {
@@ -132,13 +148,15 @@ float BarbEnemyAirCost(CCircuitAI* circuit, float total)
 				c.seen[kv.first] = frame;
 			}
 			auto it = c.seen.find(kv.first);
-			if ((it != c.seen.end()) && (frame - it->second < FRAMES_PER_SEC * 180)) {
+			if ((it != c.seen.end()) && ((frame - it->second < FRAMES_PER_SEC * 180)
+				|| ((edef->GetCostM() >= 200.f) && (!BarbOff(circuit, "BARB_NO_AIR_HEAVY")))))  // [AIR HEAVY] heavy aircraft stay remembered
+			{
 				c.cost += e->GetCost();
 			}
 		}
 		if (frame - c.logFrame >= FRAMES_PER_SEC * 60) {  // [AIR LOG] test-only - REMOVE BEFORE UPSTREAM
 			c.logFrame = frame;
-			fprintf(stderr, "[AIR LOG] ai=%d frame=%d total=%.0f recent=%.0f\n", circuit->GetSkirmishAIId(), frame, total, c.cost);
+			circuit->LOG("[AIR LOG] ai=%d min=%d total=%.0f counted=%.0f", circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60), total, c.cost);
 		}
 	}
 	return std::min(total, c.cost);
@@ -1183,7 +1201,7 @@ void CMilitaryManager::FillFrontPos(CCircuitUnit* unit, F3Vec& outPositions)
 
 	CSetupManager* setupMgr = circuit->GetSetupManager();
 	int index = -1;
-	if (getenv("BARB_NO_FRONT") == nullptr) {  // [FRONT] face the nearest known opponent, not the map centre
+	if (!BarbOff(circuit, "BARB_NO_FRONT")) {  // [FRONT] face the nearest known opponent, not the map centre
 		const AIFloat3& basePos = setupMgr->GetBasePos();
 		float sqFac = std::numeric_limits<float>::max(), sqAny = sqFac;
 		AIFloat3 facPos, anyPos, radarPos;
@@ -1515,8 +1533,69 @@ float CMilitaryManager::ClampMobileCostRatio() const
 	return (enemyMobileCost > armyCost) ? (armyCost / enemyMobileCost) : 1.f;
 }
 
+// [AA HOME] proactive anti-air around base, factories and commander (test switch: BARB_NO_AA_HOME)
+static void BarbAaHome(CCircuitAI* circuit)
+{
+	static std::map<int, int> lastFrame;
+	const int frame = circuit->GetLastFrame();
+	int& lf = lastFrame[circuit->GetSkirmishAIId()];
+	if ((frame < FRAMES_PER_SEC * 480) || (frame - lf < FRAMES_PER_SEC * 20) || BarbOff(circuit, "BARB_NO_AA_HOME")) {
+		return;
+	}
+	lf = frame;
+	CEconomyManager* ecoMgr = circuit->GetEconomyManager();
+	CBuilderManager* builderMgr = circuit->GetBuilderManager();
+	CFactoryManager* factoryMgr = circuit->GetFactoryManager();
+	if (ecoMgr->IsEnergyStalling()) {
+		return;
+	}
+	const int target = std::min(10, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 20.f));
+	int have = 0;
+	std::vector<AIFloat3> anchors = {circuit->GetSetupManager()->GetBasePos()};
+	for (const auto& kv : circuit->GetTeamUnits()) {
+		CCircuitDef* cdef = kv.second->GetCircuitDef();
+		if (cdef->IsRoleAA() && !cdef->IsMobile()) {
+			++have;
+		}
+		if ((!cdef->IsMobile() && (factoryMgr->GetFactoryDef(cdef) != nullptr)) || cdef->IsRoleComm()) {
+			anchors.push_back(kv.second->GetPos(frame));
+		}
+	}
+	for (IBuilderTask* task : builderMgr->GetTasks(IBuilderTask::BuildType::DEFENCE)) {
+		if ((task->GetBuildDef() != nullptr) && task->GetBuildDef()->IsRoleAA()) {
+			++have;
+		}
+	}
+	if (have >= target) {
+		return;
+	}
+	const int k = have;  // spread: anchor by count, angle by count
+	AIFloat3 pos = anchors[k % anchors.size()];
+	const float ang = 1.0472f * (float)(k % 6) + 0.5f * (float)(k / 6);
+	pos.x += 260.f * cosf(ang);
+	pos.z += 260.f * sinf(ang);
+	CTerrainManager::CorrectPosition(pos);
+	static const char* prefs[] = {"armflak", "corflak", "armcir", "cormadsam", "armrl", "corrl"};
+	CCircuitDef* aaDef = nullptr;
+	for (const char* name : prefs) {
+		CCircuitDef* cdef = circuit->GetCircuitDef(name);
+		if ((cdef != nullptr) && cdef->IsAvailable(frame) && builderMgr->IsBuilderInArea(cdef, pos)) {
+			aaDef = cdef;
+			break;
+		}
+	}
+	if (aaDef == nullptr) {
+		return;
+	}
+	builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::DEFENCE, IBuilderTask::Priority::NORMAL,
+			aaDef, pos, SQUARE_SIZE * 4, true));
+	circuit->LOG("[AA HOME LOG] ai=%d min=%d queued %s (%d of target %d)", circuit->GetSkirmishAIId(),
+			frame / (FRAMES_PER_SEC * 60), aaDef->GetDef()->GetName(), have + 1, target);  // test-only
+}
+
 void CMilitaryManager::UpdateDefenceTasks()
 {
+	BarbAaHome(circuit);  // [AA HOME]
 	/*
 	 * Stockpile
 	 */
@@ -1640,7 +1719,7 @@ void CMilitaryManager::UpdateDefenceTasks()
 					}
 				}
 				if (!s->spotted && (s->hits >= 3) && !s->radar && radarDefs.HasAvail()
-					&& (getenv("BARB_NO_SIEGE") == nullptr))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
+					&& (!BarbOff(circuit, "BARB_NO_SIEGE")))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
 				{
 					AIFloat3 dir = s->pos - homePos;
 					const float dist = dir.Length2D();
@@ -1683,7 +1762,7 @@ void CMilitaryManager::UpdateDefenceTasks()
 				}
 				// [SIEGE] stage 1b: radar up 20 s and still unseen (jammed or out of radar) -> send 2-3 cheap fast home units
 				if (!s->spotted && s->radar && !s->probed && (frame - s->radarFrame > FRAMES_PER_SEC * 20)
-					&& (getenv("BARB_NO_SIEGE") == nullptr))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
+					&& (!BarbOff(circuit, "BARB_NO_SIEGE")))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
 				{
 					std::vector<std::pair<float, CCircuitUnit*>> cands;
 					for (auto& kv : circuit->GetTeamUnits()) {
@@ -1749,7 +1828,7 @@ void CMilitaryManager::UpdateDefenceTasks()
 							s->hits - s->strikeHits);  // [SIEGE LOG] - REMOVE BEFORE UPSTREAM
 				}
 				if (s->spotted && !s->struck && (frame < FRAMES_PER_SEC * 60 * 20)
-					&& (getenv("BARB_NO_SIEGE") == nullptr))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
+					&& (!BarbOff(circuit, "BARB_NO_SIEGE")))  // [SIEGE TEST] A/B switch - REMOVE BEFORE UPSTREAM
 				{
 					float enemyPower = 0.f;
 					for (int eId : circuit->GetCallback()->GetEnemyUnitIdsIn(s->pos, 500.f)) {

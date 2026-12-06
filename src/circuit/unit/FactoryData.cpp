@@ -14,13 +14,31 @@
 #include "task/builder/CombatTask.h"  // [NO AIR UNDER THREAT]
 #include "util/Utils.h"
 #include "json/json.h"
+#include "Log.h"
 
 #include <algorithm>
+#include <cstdlib>  // [REBUILD LAND]
+#include <cstring>  // [REBUILD LAND]
+#include <string>  // [REBUILD LAND]
 
 namespace circuit {
 
 using namespace springai;
 using namespace terrain;
+
+// [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
+static bool BarbOffFD(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
 
 CFactoryData::CFactoryData()
 		: choiceNum(0)
@@ -109,6 +127,26 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 
 	if (availFacs.empty()) {
 		return nullptr;
+	}
+	if (isStart && (frame > FRAMES_PER_SEC * 180) && !BarbOffFD(circuit, "BARB_NO_REBUILD_LAND")) {  // [REBUILD LAND]
+		// rebuilding after losing every factory: a shipyard is a poor only-factory while a land factory is possible
+		auto isShipyard = [circuit, &mobileType](CCircuitDef::Id facId) {
+			const SMobileType::Id mt = circuit->GetCircuitDef(facId)->GetMobileId();
+			return (mt >= 0) && (mobileType[mt].maxElevation < 0.f) && !mobileType[mt].canHover;
+		};
+		if (std::any_of(availFacs.begin(), availFacs.end(), [&isShipyard](CCircuitDef::Id id) { return !isShipyard(id); })) {
+			for (CCircuitDef::Id facId : availFacs) {
+				if (isShipyard(facId)) {
+					percents[facId] -= 1000.f;  // last among equals (choice sorts by count owned, then by this score)
+					static std::map<int, int> logMin;  // test-only: one line per AI per minute
+					if (logMin[circuit->GetSkirmishAIId()] != frame / (FRAMES_PER_SEC * 60) + 1) {
+						logMin[circuit->GetSkirmishAIId()] = frame / (FRAMES_PER_SEC * 60) + 1;
+						circuit->LOG("[REBUILD LAND] ai=%d min=%d demoted %s", circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60),
+								circuit->GetCircuitDef(facId)->GetDef()->GetName());
+					}
+				}
+			}
+		}
 	}
 	{  // [NO AIR UNDER THREAT]
 		const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(circuit);

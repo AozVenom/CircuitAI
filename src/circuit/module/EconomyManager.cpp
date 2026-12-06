@@ -6,6 +6,7 @@
  */
 
 #include "module/EconomyManager.h"
+#include <cstdlib>  // [REZ FIRST] getenv - REMOVE BEFORE UPSTREAM
 #include "module/BuilderManager.h"
 #include "module/FactoryManager.h"
 #include "module/MilitaryManager.h"
@@ -18,6 +19,8 @@
 #include "task/builder/FactoryTask.h"
 #include "terrain/TerrainManager.h"
 #include "CircuitAI.h"
+#include <cstring>  // [PER-AI SWITCH]
+#include <string>  // [PER-AI SWITCH]
 #include "task/builder/CombatTask.h"  // [ECO RECOVER]
 #include "map/MapManager.h"  // [ECO RECOVER]
 #include "unit/enemy/EnemyUnit.h"  // [ECO RECOVER]
@@ -39,12 +42,78 @@
 
 namespace circuit {
 
+// [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
+static bool BarbOff(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+
 using namespace springai;
 
 #define PYLON_RANGE		500.0f
 
 const char* RES_NAME_METAL = "Metal";
 const char* RES_NAME_ENERGY = "Energy";
+
+// [BP TARGET] true while nanos owned + queued are below the income-based target (test switch: BARB_NO_BP_TARGET)
+struct SBarbBp { int frame = -1000; int owned = 0; int target = 0; int logMin = -1; bool hasT2 = false;
+	int waveFrame = -100000; int waveGoal = 0; int waveSize = 0; };  // [BP WAVE] state
+static std::map<int, SBarbBp> barbBpCache;
+static bool BarbBpHasT2Flag(CCircuitAI* circuit) { return barbBpCache[circuit->GetSkirmishAIId()].hasT2; }
+bool BarbBpShort(CCircuitAI* circuit, int queued)
+{
+	SBarbBp& c = barbBpCache[circuit->GetSkirmishAIId()];
+	const int frame = circuit->GetLastFrame();
+	if (frame - c.frame >= FRAMES_PER_SEC * 2) {
+		c.frame = frame;
+		c.owned = 0;
+		bool hasT2 = false;  // [BP TARGET T2] full nano target only once a T2+ factory stands
+		CFactoryManager* facMgr = circuit->GetFactoryManager();
+		c.hasT2 = false;
+		for (const auto& kv : circuit->GetTeamUnits()) {
+			CCircuitDef* cd = kv.second->GetCircuitDef();
+			if (cd->IsAssist()) {
+				++c.owned;
+			}
+			if (!cd->IsMobile() && (facMgr->GetFactoryDef(cd) != nullptr) && !facMgr->IsT1Factory(cd)) {
+				hasT2 = true;
+				c.hasT2 = true;
+			}
+		}
+		if (c.waveGoal > 0) {  // [BP WAVE] report how long the farm took
+			const bool done = (c.owned >= c.waveGoal);
+			if (done || (frame - c.waveFrame > FRAMES_PER_SEC * 240)) {
+				circuit->LOG("[BP WAVE DONE] ai=%d min=%d size=%d secs=%d owned=%d goal=%d %s", circuit->GetSkirmishAIId(),
+						frame / (FRAMES_PER_SEC * 60), c.waveSize, (frame - c.waveFrame) / FRAMES_PER_SEC, c.owned, c.waveGoal,
+						done ? "done" : "timeout");  // test-only
+				c.waveGoal = 0;
+			}
+		}
+		CEconomyManager* eco = circuit->GetEconomyManager();
+		const bool on = (frame >= FRAMES_PER_SEC * 360) && !eco->IsEnergyStalling() && !BarbOff(circuit, "BARB_NO_BP_TARGET");
+		c.target = on ? std::min(50, (int)(eco->GetAvgMetalIncome() * (hasT2 ? 0.2f : 0.1f))) : 0;
+		if (on && (frame / (FRAMES_PER_SEC * 60) != c.logMin)) {
+			c.logMin = frame / (FRAMES_PER_SEC * 60);
+			circuit->LOG("[BP TARGET LOG] ai=%d min=%d income=%.0f target=%d owned=%d queued=%d", circuit->GetSkirmishAIId(),
+					c.logMin, eco->GetAvgMetalIncome(), c.target, c.owned, queued);  // test-only
+		}
+	}
+	return c.owned + queued < c.target;
+}
+// [BP TARGET T2 FIRST] owns a T2+ factory (refreshed by BarbBpShort)
+static bool BarbHasT2(CCircuitAI* circuit)
+{
+	BarbBpShort(circuit, 0);
+	return BarbBpHasT2Flag(circuit);
+}
 
 CEconomyManager::CEconomyManager(CCircuitAI* circuit)
 		: IModule(circuit, new CEconomyScript(circuit->GetScriptManager(), this))
@@ -1287,7 +1356,9 @@ IBuilderTask* CEconomyManager::UpdateReclaimTasks(const AIFloat3& position, CCir
 	IBuilderTask* task = nullptr;
 	if (minSqDist < std::numeric_limits<float>::max()) {
 		task = builderMgr->GetReclaimFeatureTask(pos, 8.0f/*unit->GetCircuitDef()->GetBuildDistance()*/);
-		if (task != nullptr) {
+		const bool isPureRez = isResurrect && !unit->GetCircuitDef()->IsBuilder()
+				&& (!BarbOff(circuit, "BARB_NO_REZ_FIRST"));  // [REZ FIRST] don't fold rez bots into a reclaim job
+		if ((task != nullptr) && !isPureRez) {
 			return task;
 		}
 		task = builderMgr->GetResurrectTask(pos, 8.0f/*unit->GetCircuitDef()->GetBuildDistance()*/);
@@ -1495,6 +1566,19 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 	ZoneScoped;
 
 	CBuilderManager* builderMgr = circuit->GetBuilderManager();
+	// [FAC UNSTICK] the flag is only cleared when an energy job ends; with no energy job queued it would block
+	// factory and nano jobs for the rest of the game. Clear it so the checks below run again (they re-set it if needed).
+	if (isEnergyRequired && builderMgr->GetTasks(IBuilderTask::BuildType::ENERGY).empty()
+		&& (!BarbOff(circuit, "BARB_NO_FAC_UNSTICK")))  // A/B switch - REMOVE BEFORE UPSTREAM
+	{
+		isEnergyRequired = false;
+		static std::map<int, int> unstickLog;  // [UNSTICK LOG] ai -> count, test-only
+		const int n = ++unstickLog[circuit->GetSkirmishAIId()];
+		if ((n <= 3) || (n % 50 == 0)) {
+			circuit->LOG("[UNSTICK LOG] ai=%d min=%d count=%d factories=%d", circuit->GetSkirmishAIId(),
+					circuit->GetLastFrame() / (FRAMES_PER_SEC * 60), n, circuit->GetFactoryManager()->GetFactoryCount());
+		}
+	}
 	if (!builderMgr->CanEnqueueTask(64) || isEnergyRequired) {
 		return nullptr;
 	}
@@ -1514,9 +1598,11 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 	 */
 	CFactoryManager* factoryMgr = circuit->GetFactoryManager();
 	const bool isSwitchTime = factoryMgr->IsSwitchTime();
-	if (!isSwitchTime) {
+	const bool isBpShort = BarbBpShort(circuit, builderMgr->GetTasks(IBuilderTask::BuildType::NANO).size());  // [BP TARGET]
+	if (!isSwitchTime || (isBpShort && BarbHasT2(circuit))) {  // [BP TARGET T2 FIRST] T2 lab before nanos
 		IBuilderTask* task = nullptr;
-		if (CheckAssistRequired(position, unit, task)) {
+		// [BP TARGET] during a factory switch, only stop here if a nano was actually queued
+		if (CheckAssistRequired(position, unit, task) && (!isSwitchTime || (task != nullptr))) {
 			return task;
 		}
 	}
@@ -1556,10 +1642,22 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 	const int nanoQueued = builderMgr->GetTasks(IBuilderTask::BuildType::NANO).size();
 	const float factoryPower = factoryMgr->GetMetalRequire() * factoryMgr->GetFacModM() + nanoQueued * factoryMgr->GetAssistSpeed();
 	const float energyPower = factoryMgr->GetEnergyRequire() * factoryMgr->GetFacModE() * GetEcoEM() + nanoQueued * factoryMgr->GetAssistSpeed();
-	if ((metalFactor < factoryPower) && !isSwitchTime && (isStart || (facDef->GetCostM() > GetMetalCur()))) {
+	// [FAC REBUILD] no factory left after minute 3: if stored resources pay for it, build now instead of waiting for income
+	const bool isRebuild = isStart && (circuit->GetLastFrame() > FRAMES_PER_SEC * 30)  // [FAC START] was 180 s
+		&& (GetMetalCur() >= facDef->GetCostM())
+		&& (GetEnergyCur() >= std::min(facDef->GetCostE(), GetEnergyStore() * 0.9f))
+		&& (!BarbOff(circuit, "BARB_NO_FAC_REBUILD"));  // A/B switch - REMOVE BEFORE UPSTREAM
+	if (isRebuild) {
+		static std::map<int, int> rebuildLog;  // [REBUILD LOG] test-only
+		if (++rebuildLog[circuit->GetSkirmishAIId()] <= 3) {
+			circuit->LOG("[REBUILD LOG] ai=%d min=%d fac=%s mCur=%.0f eCur=%.0f", circuit->GetSkirmishAIId(),
+					circuit->GetLastFrame() / (FRAMES_PER_SEC * 60), facDef->GetDef()->GetName(), GetMetalCur(), GetEnergyCur());
+		}
+	}
+	if (!isRebuild && (metalFactor < factoryPower) && !isSwitchTime && (isStart || (facDef->GetCostM() > GetMetalCur()))) {
 		return nullptr;
 	}
-	if ((engyFactor < energyPower) || IsEnergyStalling()) {
+	if (!isRebuild && ((engyFactor < energyPower) || IsEnergyStalling())) {
 		isEnergyRequired = true;  // enough metal, request energy
 		UpdateEnergyTasks(geom::is_valid(position) ? position : circuit->GetSetupManager()->GetBasePos(), unit);
 		return nullptr;
@@ -2016,7 +2114,10 @@ bool CEconomyManager::CheckAssistRequired(const AIFloat3& position, CCircuitUnit
 	eiRequire += assistDef->GetUpkeepE();
 	// FIXME: Mex and other buildings have energy upkeep that's not counted.
 	//        It also doesn't count mobile buildpower
-	if (GetAvgMetalIncome() < factoryMgr->GetMetalRequire() * factoryMgr->GetFacModM() + (nanoQueued + 1) * miRequire) {
+	// [BP SURPLUS] metal piling up in storage = factories can't spend it: add build power even if income alone wouldn't justify it
+	const bool isMetalFloat = (circuit->GetLastFrame() > FRAMES_PER_SEC * 300) && (GetMetalCur() > GetMetalStore() * 0.5f) && (GetMetalCur() > 600.f) && (!BarbOff(circuit, "BARB_NO_BP_SURPLUS"));  // A/B switch - REMOVE BEFORE UPSTREAM
+	const bool isBpShort = BarbBpShort(circuit, nanoQueued);  // [BP TARGET] below the income-based nano target
+	if (!isMetalFloat && !isBpShort && (GetAvgMetalIncome() < factoryMgr->GetMetalRequire() * factoryMgr->GetFacModM() + (nanoQueued + 1) * miRequire)) {
 		return true;
 	}
 	if ((GetAvgEnergyIncome() < factoryMgr->GetEnergyRequire() * factoryMgr->GetFacModE() + (nanoQueued + 1) * eiRequire)
@@ -2025,6 +2126,91 @@ bool CEconomyManager::CheckAssistRequired(const AIFloat3& position, CCircuitUnit
 		isEnergyRequired = true;  // enough metal, request energy
 		UpdateEnergyTasks(position, unit);
 		return true;
+	}
+
+	// [BP WAVE] metal banked and well short of the nano target: order a whole nano farm at once (human-style).
+	// Several builders start it; finished nanos assist the rest (CFactoryManager::CreateAssistTask), so it chains.
+	{
+		SBarbBp& bw = barbBpCache[circuit->GetSkirmishAIId()];
+		const int missing = bw.target - bw.owned - nanoQueued;
+		if ((bw.waveGoal == 0) && (missing >= 3) && (frame - bw.waveFrame >= FRAMES_PER_SEC * 90)
+			&& (GetMetalCur() >= std::min(GetMetalStore() * 0.6f, assistDef->GetCostM() * 12.f)) && !IsEnergyStalling()  // banked: 60% full, or 12 nanos' worth (big storage)
+			&& !BarbOff(circuit, "BARB_NO_BP_WAVE"))  // A/B switch - REMOVE BEFORE UPSTREAM
+		{
+			const float eSpare = GetAvgEnergyIncome() - factoryMgr->GetEnergyRequire() * factoryMgr->GetFacModE();
+			const int nE = (eiRequire > 1.f) ? (int)(eSpare / eiRequire) - nanoQueued : 12;
+			const int nM = (int)(GetMetalCur() * 0.9f / std::max(1.f, assistDef->GetCostM()));
+			const int n = std::min(std::min(missing, 12), std::min(nE, nM));
+			if (n >= 3) {
+				// [BP WAVE ROOM] find a compact block that is really free (blocking map), so the farm doesn't scatter.
+				// Candidates: behind / left / right of every own factory (never the exit side). Best block wins.
+				std::vector<AIFloat3> best;
+				const char* bestWhere = "none";
+				const float buildDist = (unit != nullptr) ? unit->GetCircuitDef()->GetBuildDistance() : 0.f;
+				for (const auto& kv : circuit->GetTeamUnits()) {
+					CCircuitUnit* fac = kv.second;
+					CCircuitDef* fdef = fac->GetCircuitDef();
+					if (fdef->IsMobile() || (factoryMgr->GetFactoryDef(fdef) == nullptr) || fac->GetUnit()->IsBeingBuilt()) {
+						continue;
+					}
+					const AIFloat3 facPos = fac->GetPos(frame);
+					float bx = 0.f, bz = -1.f;  // "behind", the side the single nano uses
+					switch (fac->GetUnit()->GetBuildingFacing()) {
+						case UNIT_FACING_EAST:  bx = -1.f; bz = 0.f; break;
+						case UNIT_FACING_NORTH: bx = 0.f;  bz = 1.f; break;
+						case UNIT_FACING_WEST:  bx = 1.f;  bz = 0.f; break;
+						default: break;
+					}
+					const float dirs[3][2] = {{bx, bz}, {-bz, bx}, {bz, -bx}};  // behind, left, right
+					static const char* names[3] = {"behind", "left", "right"};
+					for (int d = 0; d < 3; ++d) {
+						const float dx = dirs[d][0], dz = dirs[d][1];
+						std::vector<AIFloat3> spots;
+						for (int k = 0; (k < 12) && ((int)spots.size() < n); ++k) {  // 3 rows x 4, 80 elmo spacing
+							const float back = 128.f + 80.f * (float)(k / 4);
+							const float side = 80.f * ((float)(k % 4) - 1.5f);
+							AIFloat3 p(facPos.x + dx * back - dz * side, facPos.y, facPos.z + dz * back + dx * side);
+							CTerrainManager::CorrectPosition(p);
+							if (!terrainMgr->CanBeBuiltAtSafe(assistDef, p)) {
+								continue;
+							}
+							p = terrainMgr->FindBuildSite(assistDef, p, 16.f, UNIT_FACING_SOUTH);  // really open here?
+							if (!geom::is_valid(p) || ((unit != nullptr) && !terrainMgr->CanReachAtSafe(unit, p, buildDist))) {
+								continue;
+							}
+							spots.push_back(p);
+						}
+						if (spots.size() > best.size()) {
+							best = spots;
+							bestWhere = names[d];
+						}
+					}
+				}
+				const float metalBefore = GetMetalCur();
+				if ((int)best.size() < 3) {  // no room: log it (evidence for a reclaim-to-make-room patch), retry later
+					bw.waveFrame = frame;
+					circuit->LOG("[BP WAVE NOROOM] ai=%d min=%d wanted=%d best=%d owned=%d target=%d metal=%.0f/%.0f",
+							circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60), n, (int)best.size(), bw.owned,
+							bw.target, metalBefore, GetMetalStore());  // test-only
+				} else {  // no room -> fall through to the normal single-nano order below
+				for (const AIFloat3& p : best) {
+					IBuilderTask* t = builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::NANO,
+							IBuilderTask::Priority::HIGH, assistDef, p, 0.f, true));  // shake 0: keep the block compact
+					if (outTask == nullptr) {
+						outTask = t;
+					}
+				}
+				const int queued = best.size();
+				bw.waveFrame = frame;
+				bw.waveSize = queued;
+				bw.waveGoal = bw.owned + nanoQueued + queued;
+				circuit->LOG("[BP WAVE LOG] ai=%d min=%d queued=%d of %d (%s) missing=%d nE=%d nM=%d owned=%d target=%d metal=%.0f/%.0f eInc=%.0f",
+						circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60), queued, n, bestWhere, missing, nE, nM,
+						bw.owned, bw.target, metalBefore, GetMetalStore(), GetAvgEnergyIncome());  // test-only
+				return true;
+				}
+			}
+		}
 	}
 
 	switch (factory->GetUnit()->GetBuildingFacing()) {
