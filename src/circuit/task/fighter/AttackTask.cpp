@@ -15,6 +15,13 @@
 #include "terrain/path/QueryPathSingle.h"
 #include "terrain/path/QueryPathMulti.h"
 #include "unit/action/FightAction.h"
+#include "Log.h"  // batch12 [WAVE LOST]
+#include <map>  // batch12 [WAVE LOST]
+
+namespace {  // batch12 [WAVE LOST] - REMOVE BEFORE UPSTREAM
+struct SBarbFT { int groups = 0, power = 0, reach = 0, hidden = 0, fast = 0; };
+SBarbFT barbFT;
+}
 #include "unit/action/MoveAction.h"
 #include "unit/action/SupportAction.h"
 #include "unit/enemy/EnemyUnit.h"
@@ -175,6 +182,31 @@ void CAttackTask::Update()
 //	} else {
 		FindTarget();
 //	}
+	{  // batch12 [WAVE LOST] log when a group that had a target loses it - REMOVE BEFORE UPSTREAM
+		static std::map<const void*, int> barbHad;
+		int& had = barbHad[this];
+		if (GetTarget() != nullptr) {
+			had = 1;
+		} else if (had == 1) {
+			had = 0;
+			if (units.size() >= 3) {
+				float sum = 0.f;  // batch13b
+				std::map<std::string, int> mix;
+				for (CCircuitUnit* u : units) {
+					sum += u->GetCircuitDef()->GetPower();
+					mix[std::string(u->GetCircuitDef()->GetDef()->GetName())]++;
+				}
+				std::string mixs;
+				for (auto& kv : mix) {
+					mixs += kv.first + "x" + std::to_string(kv.second) + ",";
+				}
+				circuit->LOG("[WAVE LOST] ai=%d t=%d:%02d units=%d power=%.3f unitSum=%.3f distBase=%.0f groups=%d tooStrong=%d unreachable=%d hidden=%d tooFast=%d mix=%s",
+						circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, (int)units.size(), attackPower, sum,
+						startPos.distance2D(circuit->GetSetupManager()->GetBasePos()), barbFT.groups, barbFT.power, barbFT.reach,
+						barbFT.hidden, barbFT.fast, mixs.c_str());
+			}
+		}
+	}
 
 	state = State::ROAM;
 	if (GetTarget() != nullptr) {
@@ -258,9 +290,11 @@ void CAttackTask::FindTarget()
 	bool hasGoodTarget = false;
 
 	SetTarget(nullptr);  // make adequate enemy->GetTasks().size()
+	barbFT = SBarbFT();  // batch12 [WAVE LOST]
 	const std::vector<CEnemyManager::SEnemyGroup>& groups = circuit->GetEnemyManager()->GetEnemyGroups();
 	for (unsigned i = 0; i < groups.size(); ++i) {
 		const CEnemyManager::SEnemyGroup& group = groups[i];
+		++barbFT.groups;  // batch12 [WAVE LOST]
 		const bool isOverpowered = maxPower * 0.125f > group.influence;
 		if (hasGoodTarget && isOverpowered) {
 			continue;
@@ -270,17 +304,24 @@ void CAttackTask::FindTarget()
 		if (((maxPower <= group.influence * scale) && (inflMap->GetInfluenceAt(group.pos) < INFL_SAFE))
 			|| !terrainMgr->CanMobileReachAt(area, group.pos, highestRange))
 		{
+			if ((maxPower <= group.influence * scale) && (inflMap->GetInfluenceAt(group.pos) < INFL_SAFE)) {  // batch12 [WAVE LOST]
+				++barbFT.power;
+			} else {
+				++barbFT.reach;
+			}
 			continue;
 		}
 
 		for (const ICoreUnit::Id eId : group.units) {
 			CEnemyInfo* enemy = circuit->GetEnemyInfo(eId);
 			if ((enemy == nullptr) || enemy->IsHidden()/* || (enemy->GetTasks().size() > 2)*/) {
+				++barbFT.hidden;  // batch12 [WAVE LOST]
 				continue;
 			}
 			const AIFloat3& ePos = enemy->GetPos();
 			const AIFloat3& eVel = enemy->GetVel();
 			if ((eVel.SqLength2D() >= maxSpeed)/* && (eVel.dot2D(pos - ePos) < 0)*/) {  // speed and direction
+				++barbFT.fast;  // batch12 [WAVE LOST]
 				continue;
 			}
 

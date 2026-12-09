@@ -13,6 +13,7 @@
 #include "setup/SetupManager.h"
 #include "terrain/TerrainManager.h"  // Only for CorrectPosition
 #include "CircuitAI.h"
+#include <map>  // batch12
 #include "util/Utils.h"
 #ifdef DEBUG_VIS
 #include "task/UnitTask.h"
@@ -103,8 +104,20 @@ CCircuitUnit::~CCircuitUnit()
 	delete shield;
 }
 
+static std::map<int, int> barbTaskSwitches;  // batch12 [CONF LOG] - REMOVE BEFORE UPSTREAM
+int BarbTaskSwitches(int aiId)
+{
+	auto it = barbTaskSwitches.find(aiId);
+	return (it != barbTaskSwitches.end()) ? it->second : 0;
+}
+
 void CCircuitUnit::SetTask(IUnitTask* task)
 {
+	if ((this->task != nullptr) && (task != nullptr) && (this->task != task) && circuitDef->IsMobile()
+		&& circuitDef->IsAttacker() && !circuitDef->IsRoleBuilder() && !circuitDef->IsRoleComm())
+	{
+		++barbTaskSwitches[manager->GetCircuit()->GetSkirmishAIId()];  // batch12 [CONF LOG]
+	}
 	this->task = task;
 	SetTaskFrame(manager->GetCircuit()->GetLastFrame());
 	taskState = ETaskState::NONE;

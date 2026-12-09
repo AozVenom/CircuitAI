@@ -14,6 +14,8 @@
 #include "script/FactoryScript.h"
 #include "setup/SetupManager.h"
 #include "task/builder/CombatTask.h"  // [THREAT PROD]
+#include <set>  // batch14 [ZERO POWER]
+#include <algorithm>  // batch14b
 #include "unit/enemy/EnemyManager.h"  // [AIR ENDGAME]
 #include "terrain/TerrainManager.h"
 #include "task/NilTask.h"
@@ -1744,12 +1746,50 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 	const CCombatTask::SHomeReserve homeState = CCombatTask::GetHomeReserve(circuit);
 	const bool underThreat = homeState.rebuild || ((homeState.threat > 150.f) && (homeState.army < homeState.threat));
 	const unsigned int workers = circuit->GetBuilderManager()->GetWorkerCount();
+	const bool barbZeroPow = !BarbOff(circuit, "BARB_NO_ZEROPOW");  // batch14 [ZERO POWER]
+	auto barbIsZeroPow = [&](CCircuitDef* bd) {  // armed, not AA, combat power ~0 (paralyzer-only etc.)
+		if (!barbZeroPow || !bd->IsMobile() || !(bd->IsAttacker() || bd->IsRoleAssault() || bd->IsRoleRaider())
+			|| bd->IsRoleBuilder() || bd->IsRoleAA() || !bd->IsAbleToFly() || bd->IsRoleSupport())
+		{
+			return false;  // paralyzer-only units (corbw) count as unarmed (no real dps) but carry a combat role
+		}
+		static std::map<int, float> barbFacMedian;  // ai -> median power of all armed, non-AA mobile combat units (batch14d)
+		auto fit = barbFacMedian.find(circuit->GetSkirmishAIId());
+		if (fit == barbFacMedian.end()) {
+			std::vector<float> pw;
+			for (CCircuitDef& od : circuit->GetCircuitDefs()) {
+				if (od.IsMobile() && od.IsAttacker() && !od.IsRoleBuilder() && !od.IsRoleAA() && (od.GetPower() > 0.f)) {
+					pw.push_back(od.GetPower());
+				}
+			}
+			std::sort(pw.begin(), pw.end());
+			fit = barbFacMedian.emplace(circuit->GetSkirmishAIId(), pw.empty() ? 0.f : pw[pw.size() / 2]).first;
+		}
+		{
+			static std::set<std::pair<int, int>> barbZeroChecked;
+			if (barbZeroChecked.insert(std::make_pair(circuit->GetSkirmishAIId(), bd->GetId())).second) {
+				const std::string cname(bd->GetDef()->GetName());
+				circuit->LOG("[ZERO CHECK] ai=%d %s power=%.4f median=%.4f attacker=%d", circuit->GetSkirmishAIId(), cname.c_str(),
+						bd->GetPower(), fit->second, bd->IsAttacker() ? 1 : 0);
+			}
+		}
+		if (bd->GetPower() >= 0.1f * fit->second) {
+			return false;
+		}
+		static std::set<std::pair<int, int>> barbZeroLogged;
+		if (barbZeroLogged.insert(std::make_pair(circuit->GetSkirmishAIId(), bd->GetId())).second) {
+			const std::string zname(bd->GetDef()->GetName());
+			circuit->LOG("[ZERO POWER] ai=%d skipped %s power=%.4f median=%.4f", circuit->GetSkirmishAIId(), zname.c_str(), bd->GetPower(), fit->second);
+		}
+		return true;
+	};
 	auto isAvailableDef = [&](CCircuitDef* bd) {
 		return (((bd->GetCloakCost() < .1f)/* || (energyNet > bd->GetCloakCost())*/ || !isEnergyStalling)
 			&& bd->IsAvailable(frame)
 			&& (isActive || bd->IsAttrRare())
 			&& terrainMgr->CanBeBuiltAt(bd, pos, range)
 			&& isEnemyInArea(bd)
+			&& !barbIsZeroPow(bd)  // batch14 [ZERO POWER]
 			&& !(underThreat && bd->IsMobile() && (bd->IsBuilder() || !bd->IsAttacker()) && (workers >= 4)));  // [THREAT PROD] [THREAT FIX] no builders/unarmed units while overrun (keep at least 4 incl. commander)
 	};
 

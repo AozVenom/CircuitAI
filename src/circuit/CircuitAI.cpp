@@ -25,6 +25,17 @@
 #include "task/PlayerTask.h"
 #include "unit/CircuitUnit.h"
 #include "unit/enemy/EnemyUnit.h"
+#include "map/OpponentHeatMap.h"  // batch12 [CONF LOG]
+#include "task/builder/CombatTask.h"  // batch12 [CONF LOG]
+#include "task/IdleTask.h"  // batch13 [LEAK RESP]
+#include "task/fighter/FighterTask.h"  // batch13 [LEAK RESP]
+#include "task/static/RecruitTask.h"  // batch14 [LEAK PROD]
+#include <algorithm>  // batch13
+#include <cstdlib>  // batch13
+#include <cstring>  // batch13
+#include <array>  // batch12
+#include <deque>  // batch12
+#include <cmath>  // batch12
 #include "util/GameAttribute.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
@@ -63,6 +74,477 @@ namespace circuit {
 
 using namespace springai;
 using namespace terrain;
+
+// ---- batch12 measuring layer: [LEAK LOG] [CONF LOG] [OPP LOG] - logs only, no behaviour change - REMOVE BEFORE UPSTREAM
+int BarbTaskSwitches(int aiId);  // CircuitUnit.cpp
+static const float BARB_LEAK_RING = 2000.f;  // a ground raid on buildings/builders this close to base is a leak
+static const float BARB_LEAK_JOIN = 900.f;   // hits this close to an open leak belong to it
+struct SBarbLeak {
+	int id = 0, start = 0, lastHit = 0, hits = 0, resp = -1, owner = -1, raidN = 0, lostN = 0, killN = 0;
+	AIFloat3 pos, lastPos;
+	float raidPow = 0.f, peakPow = 0.f, speed = 0.f, ownNear = 0.f, ownHome = 0.f, lostV = 0.f, killV = 0.f;
+	std::string who;
+	std::vector<int> respIds;  // batch13 [LEAK RESP] units sent to this leak
+	float respPow = 0.f;
+	int respSent = 0, lastOrder = 0;
+	bool prodReq = false;  // batch14 [LEAK PROD]
+};
+struct SBarbMeasure {
+	std::vector<SBarbLeak> leaks;
+	int nextId = 1, lastBaseHit = -1, lastSeenNear = -1, lastSeenAny = -1, nextConf = 0, nextOpp = 0, lastSwitches = 0;
+	std::deque<std::pair<int, float>> lost, killed;  // (frame, metal): own losses to enemies, our kills
+	int lastProd = -100000, lastPorc = -100000;  // batch14 [LEAK PROD] [LEAK PORC]
+	std::map<int, std::array<float, 4>> opp;  // enemy allyTeam -> {kills, kill metal, losses, loss metal}
+};
+static std::map<int, SBarbMeasure> barbMeasure;  // per skirmishAIId (all AIs share the process)
+
+static bool BarbIsArmy(const CCircuitDef* d)
+{
+	return d->IsMobile() && d->IsAttacker() && !d->IsRoleBuilder() && !d->IsRoleComm();
+}
+
+static int BarbGuessOwner(CCircuitAI* c, CEnemyInfo* e, const AIFloat3& pos)
+{
+	if (e != nullptr) {
+		return e->GetAllyTeam();
+	}
+	COpponentHeatMap* hm = c->GetMapManager()->GetHeatMap();
+	if (hm == nullptr) {
+		return -1;
+	}
+	float share = 0.f;
+	const int g = hm->GuessOwnerAt(pos, &share, 2);
+	return (share >= 0.6f) ? g : -1;
+}
+
+static float BarbArmyNear(CCircuitAI* c, const AIFloat3& pos, float r, int frame)
+{
+	float p = 0.f;
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if (BarbIsArmy(d) && (kv.second->GetPos(frame).SqDistance2D(pos) < SQUARE(r))) {
+			p += d->GetPower();
+		}
+	}
+	return p;
+}
+
+static float BarbRaidNear(CCircuitAI* c, const AIFloat3& pos, float r, int* outN, float* outSpeed)
+{
+	float p = 0.f, sp = 0.f;
+	int n = 0;
+	for (int eId : c->GetCallback()->GetEnemyUnitIdsIn(pos, r)) {
+		CEnemyInfo* e = c->GetEnemyInfo(eId);
+		CCircuitDef* d = (e != nullptr) ? e->GetCircuitDef() : nullptr;
+		if ((d == nullptr) || !d->IsMobile() || !d->IsAttacker() || d->IsAbleToFly()) {
+			continue;
+		}
+		p += d->GetPower();
+		sp = std::max(sp, d->GetSpeed());
+		++n;
+	}
+	*outN = n;
+	*outSpeed = sp;
+	return p;
+}
+
+static void BarbMeasureHit(CCircuitAI* c, CCircuitUnit* unit, CEnemyInfo* attacker, float wRange)
+{
+	CCircuitDef* cd = unit->GetCircuitDef();
+	if (BarbIsArmy(cd) || (wRange >= 600.f)) {
+		return;  // army fights and long-range fire ([SIEGE]) are not leaks
+	}
+	CCircuitDef* ad = (attacker != nullptr) ? attacker->GetCircuitDef() : nullptr;
+	if ((ad != nullptr) && (ad->IsAbleToFly() || !ad->IsMobile())) {
+		return;  // air raids and enemy turrets are not ground leaks
+	}
+	const int frame = c->GetLastFrame();
+	const AIFloat3 hit = unit->GetPos(frame);
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	if (hit.SqDistance2D(base) > SQUARE(BARB_LEAK_RING)) {
+		return;
+	}
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	m.lastBaseHit = frame;
+	for (SBarbLeak& l : m.leaks) {
+		if ((l.lastPos.SqDistance2D(hit) < SQUARE(BARB_LEAK_JOIN)) || (l.pos.SqDistance2D(hit) < SQUARE(BARB_LEAK_JOIN))) {
+			l.lastHit = frame;
+			l.lastPos = hit;
+			++l.hits;
+			return;
+		}
+	}
+	if (m.leaks.size() >= 6) {
+		return;
+	}
+	SBarbLeak l;
+	l.id = m.nextId++;
+	l.start = l.lastHit = frame;
+	l.hits = 1;
+	l.pos = l.lastPos = hit;
+	l.owner = BarbGuessOwner(c, attacker, (attacker != nullptr) ? attacker->GetPos() : hit);
+	l.raidPow = l.peakPow = BarbRaidNear(c, hit, 700.f, &l.raidN, &l.speed);
+	l.ownNear = BarbArmyNear(c, hit, 700.f, frame);
+	l.ownHome = BarbArmyNear(c, base, BARB_LEAK_RING, frame);
+	l.who = (ad != nullptr) ? std::string(ad->GetDef()->GetName()) : std::string("unseen");
+	const std::string hitName(cd->GetDef()->GetName());
+	c->LOG("[LEAK LOG] ai=%d id=%d t=%d:%02d x=%.0f z=%.0f distBase=%.0f hit=%s attacker=%s owner=%d raid=%d raidPower=%.0f raidSpeed=%.0f ownNear=%.0f ownHome=%.0f",
+			c->GetSkirmishAIId(), l.id, frame / 1800, frame % 1800 / 30, hit.x, hit.z, hit.distance2D(base), hitName.c_str(),
+			l.who.c_str(), l.owner, l.raidN, l.raidPow, l.speed, l.ownNear, l.ownHome);
+	m.leaks.push_back(l);
+}
+
+static void BarbMeasureLoss(CCircuitAI* c, CCircuitUnit* unit, CEnemyInfo* attacker)
+{
+	const int frame = c->GetLastFrame();
+	if ((attacker == nullptr) && ((unit->GetDamagedFrame() < 0) || (frame - unit->GetDamagedFrame() > FRAMES_PER_SEC * 5))) {
+		return;  // reclaimed or self-destructed, not lost to an enemy
+	}
+	CCircuitDef* cd = unit->GetCircuitDef();
+	const float v = cd->GetCostM();
+	const AIFloat3 pos = unit->GetPos(frame);
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	m.lost.emplace_back(frame, v);
+	std::array<float, 4>& r = m.opp[BarbGuessOwner(c, attacker, pos)];
+	r[2] += 1.f;
+	r[3] += v;
+	if (!BarbIsArmy(cd)) {
+		for (SBarbLeak& l : m.leaks) {
+			if ((l.lastPos.SqDistance2D(pos) < SQUARE(BARB_LEAK_JOIN)) || (l.pos.SqDistance2D(pos) < SQUARE(BARB_LEAK_JOIN))) {
+				++l.lostN;
+				l.lostV += v;
+				break;
+			}
+		}
+	}
+}
+
+static void BarbMeasureKill(CCircuitAI* c, CEnemyInfo* e)
+{
+	CCircuitDef* d = e->GetCircuitDef();
+	const float v = (d != nullptr) ? d->GetCostM() : 0.f;
+	const AIFloat3 pos = e->GetPos();
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	m.killed.emplace_back(c->GetLastFrame(), v);
+	std::array<float, 4>& r = m.opp[e->GetAllyTeam()];
+	r[0] += 1.f;
+	r[1] += v;
+	for (SBarbLeak& l : m.leaks) {
+		if ((l.lastPos.SqDistance2D(pos) < SQUARE(BARB_LEAK_JOIN)) || (l.pos.SqDistance2D(pos) < SQUARE(BARB_LEAK_JOIN))) {
+			++l.killN;
+			l.killV += v;
+			break;
+		}
+	}
+}
+
+static bool BarbOffAI(const CCircuitAI* c, const char* name)
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+
+// [LEAK RESP] batch13: a raid hitting base buildings/builders with none of our army there: send the nearest idle,
+// staged (DEFEND) or home raider units - never marching waves - about 1.5x the raid, at least 2 units, at most 12
+// per leak and 40% of the army inside the base ring across all leaks.
+static void BarbLeakRespond(CCircuitAI* c, SBarbLeak& l, int frame, float raidNow, float homePow, float& usedPow, int& lastProd)
+{
+	if ((l.ownNear > 0.f) || (frame - l.lastHit > FRAMES_PER_SEC * 5) || BarbOffAI(c, "BARB_NO_LEAK_RESP")) {
+		return;  // a front fight (our army was there), or the raid went quiet
+	}
+	if (!l.respIds.empty() && (frame - l.lastOrder >= FRAMES_PER_SEC * 5)) {  // follow the raid
+		l.lastOrder = frame;
+		for (int id : l.respIds) {
+			CCircuitUnit* u = c->GetTeamUnit(id);
+			if ((u != nullptr) && (u->GetTask()->GetType() == IUnitTask::Type::PLAYER)) {
+				TRY_UNIT(c, u,
+					u->CmdFightTo(l.lastPos, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, frame + FRAMES_PER_SEC * 60);
+				)
+			}
+		}
+	}
+	const float need = 1.5f * std::max(l.peakPow, raidNow);
+	const float cap = 0.4f * homePow;
+	auto enough = [&]() {
+		return ((l.respPow >= need) && (l.respSent >= 2)) || (l.respSent >= 12) || (usedPow >= cap);
+	};
+	// [LEAK PROD] batch14: short of ~1.5x the raid -> the factory nearest the raid builds 1-3 raiders now
+	// (once per leak, 30 s per AI); [LEAK RESP] sends them while the raid lasts.
+	auto requestProd = [&]() {
+		if ((l.respPow >= need) || l.prodReq || (frame - lastProd < FRAMES_PER_SEC * 30) || BarbOffAI(c, "BARB_NO_LEAK_PROD")) {
+			return;
+		}
+		l.prodReq = true;
+		CFactoryManager* fm = c->GetFactoryManager();
+		CCircuitUnit* fac = fm->GetClosestFactory(l.lastPos);
+		CCircuitDef* rdef = (fac != nullptr) ? fm->GetRoleDef(fac->GetCircuitDef(), ROLE_TYPE(RAIDER)) : nullptr;
+		if ((rdef == nullptr) || !rdef->IsAvailable(frame) || rdef->IsAbleToFly()) {
+			return;
+		}
+		lastProd = frame;
+		const float gap = std::max(0.f, need - l.respPow);
+		const int k = std::max(1, std::min(3, (int)std::ceil(gap / std::max(rdef->GetPower(), 0.1f))));
+		const AIFloat3& facPos = fac->GetPos(frame);
+		for (int i = 0; i < k; ++i) {
+			fm->Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::FIREPOWER, CRecruitTask::Priority::NOW, rdef, facPos, 64.f));
+		}
+		const std::string rname(rdef->GetDef()->GetName());
+		c->LOG("[LEAK PROD] ai=%d id=%d t=%d:%02d n=%d unit=%s gap=%.0f distFactory=%.0f",
+				c->GetSkirmishAIId(), l.id, frame / 1800, frame % 1800 / 30, k, rname.c_str(), gap, facPos.distance2D(l.lastPos));
+	};
+	if (enough()) {
+		requestProd();
+		return;
+	}
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	std::vector<std::pair<float, CCircuitUnit*>> cand;
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitUnit* u = kv.second;
+		CCircuitDef* d = u->GetCircuitDef();
+		if (!BarbIsArmy(d) || d->IsAbleToFly() || !d->HasSurfToLand() || d->IsRoleArty() || (d->GetSpeed() <= 0.f)) {
+			continue;
+		}
+		const AIFloat3 p = u->GetPos(frame);
+		const float dist = p.distance2D(l.lastPos);
+		if (dist > 2500.f) {
+			continue;
+		}
+		IUnitTask* t = u->GetTask();
+		bool ok = (t->GetType() == IUnitTask::Type::IDLE);
+		if (t->GetType() == IUnitTask::Type::FIGHTER) {
+			const IFighterTask::FightType ft = static_cast<IFighterTask*>(t)->GetFightType();
+			ok = (ft == IFighterTask::FightType::DEFEND)
+				|| ((ft == IFighterTask::FightType::RAID) && (p.SqDistance2D(base) < SQUARE(BARB_LEAK_RING)));
+		}
+		if (ok) {
+			cand.emplace_back(dist / d->GetSpeed(), u);
+		}
+	}
+	std::sort(cand.begin(), cand.end(), [](const std::pair<float, CCircuitUnit*>& a, const std::pair<float, CCircuitUnit*>& b) {
+		return a.first < b.first;
+	});
+	int sent = 0;
+	float eta = 0.f;
+	for (auto& cu : cand) {
+		if (enough()) {
+			break;
+		}
+		CCircuitUnit* u = cu.second;
+		u->GetTask()->GetManager()->AssignPlayerTask(u);
+		TRY_UNIT(c, u,
+			u->CmdFightTo(l.lastPos, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, frame + FRAMES_PER_SEC * 60);
+			u->CmdWantedSpeed(NO_SPEED_LIMIT);
+		)
+		const float pw = u->GetCircuitDef()->GetPower();
+		l.respIds.push_back(u->GetId());
+		l.respPow += pw;
+		usedPow += pw;
+		++l.respSent;
+		++sent;
+		eta = std::max(eta, cu.first);
+	}
+	if (sent > 0) {
+		l.lastOrder = frame;
+		c->LOG("[LEAK RESP] ai=%d id=%d t=%d:%02d sent=%d total=%d power=%.0f need=%.0f cap=%.0f eta=%.0f candidates=%d",
+				c->GetSkirmishAIId(), l.id, frame / 1800, frame % 1800 / 30, sent, l.respSent, l.respPow, need, cap, eta,
+				(int)cand.size());
+	}
+	requestProd();  // batch14 [LEAK PROD]
+}
+
+// [LEAK PORC] batch14: a real leak that cost us 100+ metal where no armed building of ours stands within 500
+// of the first hit: one default cheap turret there, high priority (45 s per AI) - the same gap meets a gun next time.
+static void BarbLeakPorc(CCircuitAI* c, const SBarbLeak& l, int frame, int& lastPorc)
+{
+	if ((l.ownNear > 0.f) || (l.lostV < 100.f) || (frame - lastPorc < FRAMES_PER_SEC * 45) || BarbOffAI(c, "BARB_NO_LEAK_PORC")) {
+		return;
+	}
+	CCircuitDef* pdef = c->GetMilitaryManager()->GetDefaultPorc();
+	if ((pdef == nullptr) || !pdef->IsAvailable(frame)) {
+		return;
+	}
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if (!d->IsMobile() && d->IsAttacker() && (kv.second->GetPos(frame).SqDistance2D(l.pos) < SQUARE(500.f))) {
+			return;
+		}
+	}
+	lastPorc = frame;
+	c->GetBuilderManager()->Enqueue(TaskB::Common(IBuilderTask::BuildType::DEFENCE, IBuilderTask::Priority::HIGH,
+			pdef, l.pos, SQUARE_SIZE * 2, true));
+	const std::string pname(pdef->GetDef()->GetName());
+	c->LOG("[LEAK PORC] ai=%d id=%d t=%d:%02d turret=%s x=%.0f z=%.0f lostValue=%.0f",
+			c->GetSkirmishAIId(), l.id, frame / 1800, frame % 1800 / 30, pname.c_str(), l.pos.x, l.pos.z, l.lostV);
+}
+
+static void BarbLeakRelease(CCircuitAI* c, SBarbLeak& l)  // [LEAK RESP] back to normal control
+{
+	for (int id : l.respIds) {
+		CCircuitUnit* u = c->GetTeamUnit(id);
+		if ((u != nullptr) && (u->GetTask()->GetType() == IUnitTask::Type::PLAYER)) {
+			ITaskModule* mgr = u->GetTask()->GetManager();
+			mgr->AssignTask(u, mgr->GetIdleTask());
+		}
+	}
+	l.respIds.clear();
+}
+
+static void BarbMeasureTick(CCircuitAI* c, int frame)
+{
+	if ((frame <= 0) || ((frame + c->GetSkirmishAIId() * 7) % FRAMES_PER_SEC != 0)) {
+		return;  // once a second, staggered per AI
+	}
+	const int ai = c->GetSkirmishAIId();
+	SBarbMeasure& m = barbMeasure[ai];
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	for (auto& kv : c->GetEnemyInfos()) {
+		CEnemyInfo* e = kv.second;
+		CCircuitDef* d = e->GetCircuitDef();
+		if (e->IsHidden() || (d == nullptr) || !d->IsMobile() || !d->IsAttacker()) {
+			continue;
+		}
+		m.lastSeenAny = frame;
+		if (e->GetPos().SqDistance2D(base) < SQUARE(3000.f)) {
+			m.lastSeenNear = frame;
+			break;
+		}
+	}
+	float homePow = 0.f, usedPow = 0.f;  // batch13 [LEAK RESP]
+	if (!m.leaks.empty()) {
+		homePow = BarbArmyNear(c, base, BARB_LEAK_RING, frame);
+		for (const SBarbLeak& ol : m.leaks) {
+			usedPow += ol.respPow;
+		}
+	}
+	for (auto it = m.leaks.begin(); it != m.leaks.end();) {
+		SBarbLeak& l = *it;
+		int n = 0;
+		float sp = 0.f;
+		const float raidNow = BarbRaidNear(c, l.lastPos, 700.f, &n, &sp);
+		l.peakPow = std::max(l.peakPow, raidNow);
+		if ((l.resp < 0) && (BarbArmyNear(c, l.lastPos, 500.f, frame) > 0.f)) {
+			l.resp = frame;
+		}
+		BarbLeakRespond(c, l, frame, raidNow, homePow, usedPow, m.lastProd);  // batch13 [LEAK RESP]
+		if (frame - l.lastHit > FRAMES_PER_SEC * 20) {
+			c->LOG("[LEAK END] ai=%d id=%d t=%d:%02d dur=%d resp=%d hits=%d lost=%d lostValue=%.0f killed=%d killValue=%.0f peakRaid=%.0f ownNear=%.0f owner=%d attacker=%s sent=%d",
+					ai, l.id, frame / 1800, frame % 1800 / 30, (l.lastHit - l.start) / FRAMES_PER_SEC,
+					(l.resp < 0) ? -1 : (l.resp - l.start) / FRAMES_PER_SEC, l.hits, l.lostN, l.lostV, l.killN, l.killV,
+					l.peakPow, l.ownNear, l.owner, l.who.c_str(), l.respSent);
+			BarbLeakPorc(c, l, frame, m.lastPorc);  // batch14 [LEAK PORC]
+			BarbLeakRelease(c, l);  // batch13 [LEAK RESP]
+			it = m.leaks.erase(it);
+		} else {
+			++it;
+		}
+	}
+	while (!m.lost.empty() && (frame - m.lost.front().first > FRAMES_PER_SEC * 180)) {
+		m.lost.pop_front();
+	}
+	while (!m.killed.empty() && (frame - m.killed.front().first > FRAMES_PER_SEC * 180)) {
+		m.killed.pop_front();
+	}
+	COpponentHeatMap* hm = c->GetMapManager()->GetHeatMap();
+	if (frame >= m.nextConf) {
+		const int min = frame / (FRAMES_PER_SEC * 60);
+		const char phase = (min < 8) ? 'E' : (min < 25) ? 'M' : 'L';
+		const int win = (phase == 'E') ? 45 : (phase == 'M') ? 90 : 180;
+		m.nextConf = frame + FRAMES_PER_SEC * ((phase == 'E') ? 30 : 60);
+		float lostV = 0.f, killV = 0.f;
+		for (auto& p : m.lost) {
+			if (frame - p.first <= win * FRAMES_PER_SEC) {
+				lostV += p.second;
+			}
+		}
+		for (auto& p : m.killed) {
+			if (frame - p.first <= win * FRAMES_PER_SEC) {
+				killV += p.second;
+			}
+		}
+		const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
+		const float income = c->GetEconomyManager()->GetAvgMetalIncome();
+		const float danger = hs.threat / (hs.threat + hs.army + 1.f);
+		const float calm = (m.lastBaseHit < 0) ? 999.f : (frame - m.lastBaseHit) / float(FRAMES_PER_SEC);
+		const float seenNear = (m.lastSeenNear < 0) ? -1.f : (frame - m.lastSeenNear) / float(FRAMES_PER_SEC);
+		const float seenAny = (m.lastSeenAny < 0) ? -1.f : (frame - m.lastSeenAny) / float(FRAMES_PER_SEC);
+		const float w = c->GetMap()->GetWidth() * SQUARE_SIZE;
+		const float h = c->GetMap()->GetHeight() * SQUARE_SIZE;
+		const float diag = std::sqrt(w * w + h * h);
+		int rivals = 0;
+		float nearest = -1.f, pressure = 0.f;
+		if (hm != nullptr) {
+			hm->GetExposure(base, 0.35f * diag, 3000.f, &rivals, &nearest, &pressure);
+		}
+		const float lossRate = lostV / std::max(100.f, income * win * 0.5f);
+		const float stale = ((seenAny >= 0.f) && (seenAny <= win)) ? 1.f : 0.7f;  // seeing nobody is not proof of safety
+		const float conf = (1.f - danger) * (1.f - danger) * std::exp(-lossRate)
+				* (0.5f + 0.5f * std::min(1.f, calm / win)) * stale;
+		int units = 0;
+		for (auto& kv : c->GetTeamUnits()) {
+			units += BarbIsArmy(kv.second->GetCircuitDef()) ? 1 : 0;
+		}
+		const int sw = BarbTaskSwitches(ai);
+		c->LOG("[CONF LOG] ai=%d min=%d phase=%c conf=%.2f danger=%.2f threat=%.0f army=%.0f lost=%.0f killed=%.0f win=%d calm=%.0f seenNear=%.0f seenAny=%.0f stale=%.1f rivals=%d nearest=%.0f pressure=%.0f income=%.1f units=%d switches=%d",
+				ai, min, phase, conf, danger, hs.threat, hs.army, lostV, killV, win, calm, seenNear, seenAny, stale,
+				rivals, nearest, pressure, income, units, sw - m.lastSwitches);
+		m.lastSwitches = sw;
+	}
+	if (frame >= m.nextOpp) {
+		m.nextOpp = frame + FRAMES_PER_SEC * 120;
+		std::map<int, std::array<int, 3>> known;  // allyTeam -> {AA, eco buildings, open eco}
+		std::map<int, std::vector<AIFloat3>> armed, eco;
+		for (auto& kv : c->GetEnemyInfos()) {
+			CEnemyInfo* e = kv.second;
+			CCircuitDef* d = e->GetCircuitDef();
+			if (d == nullptr) {
+				continue;
+			}
+			const int a = e->GetAllyTeam();
+			if (!d->IsAbleToFly() && d->IsAttacker() && d->HasSurfToAir()) {
+				known[a][0]++;
+			}
+			if (!d->IsMobile()) {
+				(d->IsAttacker() ? armed : eco)[a].push_back(e->GetPos());
+			}
+		}
+		for (auto& kv : eco) {
+			known[kv.first][1] = kv.second.size();
+			const std::vector<AIFloat3>& guns = armed[kv.first];
+			for (const AIFloat3& p : kv.second) {
+				bool covered = false;
+				for (const AIFloat3& g : guns) {
+					if (g.SqDistance2D(p) < SQUARE(600.f)) {
+						covered = true;
+						break;
+					}
+				}
+				known[kv.first][2] += covered ? 0 : 1;
+			}
+		}
+		for (auto& kv : m.opp) {
+			known[kv.first];
+		}
+		std::string line;
+		char buf[160];
+		for (auto& kv : known) {
+			const std::array<float, 4> r = m.opp.count(kv.first) ? m.opp[kv.first] : std::array<float, 4>{0.f, 0.f, 0.f, 0.f};
+			snprintf(buf, sizeof(buf), " a%d:k=%.0f/%.0f,l=%.0f/%.0f,aa=%d,eco=%d,open=%d", kv.first, r[0], r[1], r[2], r[3],
+					kv.second[0], kv.second[1], kv.second[2]);
+			line += buf;
+		}
+		float fdist = -1.f;
+		const int focus = (hm != nullptr) ? hm->GetFocusOpponent(base, &fdist) : -1;
+		c->LOG("[OPP LOG] ai=%d min=%d focus=%d focusDist=%.0f%s", ai, frame / (FRAMES_PER_SEC * 60), focus, fdist, line.c_str());
+	}
+}
+// ---- end batch12 helpers
 
 #define ACTION_UPDATE_RATE	32
 #define RELEASE_RESIGN		100
@@ -384,6 +866,9 @@ int CCircuitAI::HandleGameEvent(int topic, const void* data)
 			struct SEnemyDestroyedEvent* evt = (struct SEnemyDestroyedEvent*)data;
 			CEnemyInfo* enemy = GetEnemyInfo(evt->enemy);
 			if (enemy != nullptr) {
+				if (GetTeamUnit(evt->attacker) != nullptr) {  // batch12 [OPP LOG] we killed it
+					BarbMeasureKill(this, enemy);
+				}
 				allyTeam->DyingEnemy(enemy->GetData(), lastFrame);
 				ret = 0;
 			} else {
@@ -819,6 +1304,7 @@ int CCircuitAI::Update(int frame)
 {
 	destroyed.clear();
 	lastFrame = frame;
+	BarbMeasureTick(this, frame);  // batch12 [LEAK END] [CONF LOG] [OPP LOG]
 	static bool barbDefsLogged = false;  // [DEFS LOG] exact unit id -> name list once per game - REMOVE BEFORE UPSTREAM
 	if (!barbDefsLogged && (frame > 0)) {
 		barbDefsLogged = true;
@@ -1249,12 +1735,16 @@ int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int we
 	for (auto& module : modules) {
 		module->UnitDamaged(unit, attacker);
 	}
+	if (IsValidWeaponDefId(weaponId) && (GetFriendlyUnit(attackerId) == nullptr)) {  // batch12 [LEAK LOG]
+		BarbMeasureHit(this, unit, attacker, weaponDefs[weaponId].GetRange());
+	}
 
 	return 0;  // signaling: OK
 }
 
 int CCircuitAI::UnitDestroyed(CCircuitUnit* unit, CEnemyInfo* attacker)
 {
+	BarbMeasureLoss(this, unit, attacker);  // batch12 [OPP LOG]
 	if (unit->GetCircuitDef()->IsRoleComm()) {  // [COMM DEATH LOG] - REMOVE BEFORE UPSTREAM
 		LOG("[COMM DEATH LOG] ai=%d frame=%d distFromBase=%.0f", skirmishAIId, lastFrame,
 				unit->GetPos(lastFrame).distance2D(setupManager->GetBasePos()));  // [COMM DEATH LOG] - REMOVE BEFORE UPSTREAM
