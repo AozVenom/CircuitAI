@@ -436,9 +436,17 @@ static bool BarbOffAI(const CCircuitAI* c, const char* name)
 // [LEAK RESP] batch13: a raid hitting base buildings/builders with none of our army there: send the nearest idle,
 // staged (DEFEND) or home raider units - never marching waves - about 1.5x the raid, at least 2 units, at most 12
 // per leak and 40% of the army inside the base ring across all leaks.
+static bool BarbLeakStale(CCircuitAI* c, const SBarbLeak& l, int frame)  // batch17n [LEAK RESP] our units are near but the raid keeps hitting
+{
+static std::map<std::pair<int, int>, int> first;
+auto it = first.emplace(std::make_pair(c->GetSkirmishAIId(), l.id), frame).first;
+const char* v = getenv("BARB_LEAK_STALE");
+const int sec = (v != nullptr) ? atoi(v) : 8;
+return (sec >= 0) && (frame - it->second > FRAMES_PER_SEC * sec);
+}
 static void BarbLeakRespond(CCircuitAI* c, SBarbLeak& l, int frame, float raidNow, float homePow, float& usedPow, int& lastProd)
 {
-	if ((l.ownNear > 0.f) || (frame - l.lastHit > FRAMES_PER_SEC * 5) || BarbOffAI(c, "BARB_NO_LEAK_RESP")) {
+	if (((l.ownNear > 0.f) && !BarbLeakStale(c, l, frame)) || (frame - l.lastHit > FRAMES_PER_SEC * 5) || BarbOffAI(c, "BARB_NO_LEAK_RESP")) {
 		return;  // a front fight (our army was there), or the raid went quiet
 	}
 	if (!l.respIds.empty() && (frame - l.lastOrder >= FRAMES_PER_SEC * 5)) {  // follow the raid
