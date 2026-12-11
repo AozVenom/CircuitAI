@@ -31,6 +31,10 @@
 #include "task/fighter/FighterTask.h"  // batch13 [LEAK RESP]
 #include "task/static/RecruitTask.h"  // batch14 [LEAK PROD]
 #include <algorithm>  // batch13
+#include <set>  // batch15
+#include "unit/enemy/EnemyManager.h"  // batch16
+#include "unit/action/TravelAction.h"  // batch16n
+#include "task/fighter/SquadTask.h"  // batch17a
 #include <cstdlib>  // batch13
 #include <cstring>  // batch13
 #include <array>  // batch12
@@ -89,14 +93,119 @@ struct SBarbLeak {
 	int respSent = 0, lastOrder = 0;
 	bool prodReq = false;  // batch14 [LEAK PROD]
 };
+struct SBarbScreen {  // batch16k [SCREEN]
+	bool cfgLogged = false;
+	AIFloat3 to, from;
+	int until = -1, lastStart = -FRAMES_PER_SEC * 60, lastOrder = -1, bombers = 0, sentNow = 0;
+	int lostN = 0;
+	float lostV = 0.f;
+	std::vector<int> ids;
+};
+static std::map<int, SBarbScreen> barbScreen;
+
+struct SBarbAirTrack {  // batch16j [BOMB LOG2]
+	std::string tgt = "none";
+	AIFloat3 tgtPos;
+	int tgtFrame = -1, retreatFrame = -1;
+	AIFloat3 retreatPos;
+	float retreatHp = 0.f;
+};
 struct SBarbMeasure {
 	std::vector<SBarbLeak> leaks;
 	int nextId = 1, lastBaseHit = -1, lastSeenNear = -1, lastSeenAny = -1, nextConf = 0, nextOpp = 0, lastSwitches = 0;
 	std::deque<std::pair<int, float>> lost, killed;  // (frame, metal): own losses to enemies, our kills
 	int lastProd = -100000, lastPorc = -100000;  // batch14 [LEAK PROD] [LEAK PORC]
+	float lastConf = -1.f, prevConf = -1.f;  // batch15 [PROJECT] last two [CONF LOG] readings
+	int lastRealLeak = -1, nextAirTally = 0;  // batch16 [AIR END v2]
+	bool airEndSeen = false;
+	std::set<int> airPre, airIds;  // aircraft that existed before the air endgame / built during it
+	float airKillV = 0.f, airLostV = 0.f;
+	int airKillN = 0, airLostN = 0;
+	std::map<int, std::string> airName;  // batch16e [AIR END MIX] id -> type
+	std::map<std::string, std::array<float, 5>> airMix;  // type -> {built, lost, lost metal, kills, kill metal}
+	std::map<std::string, std::array<float, 2>> airKillers;  // enemy type that killed them -> {n, metal}
+	std::map<int, std::string> airLastWpn;  // batch16f id -> weapon that last hit it
+	std::map<int, int> airKillsById;  // batch16i [BOMB LOG] kills per endgame aircraft
+	std::map<int, SBarbAirTrack> airTrack;  // batch16j
 	std::map<int, std::array<float, 4>> opp;  // enemy allyTeam -> {kills, kill metal, losses, loss metal}
 };
 static std::map<int, SBarbMeasure> barbMeasure;  // per skirmishAIId (all AIs share the process)
+
+// batch16 [AIR END v2] signals for CEnemyManager::IsAirEndgame(): metal killed / lost in the last 3 min, seconds
+// since the last hit of a real leak (1e9 if none yet)
+void BarbAirEndStats(CCircuitAI* c, float* kill3, float* lost3, float* leakAgo)
+{
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	float k = 0.f, l = 0.f;
+	for (auto& p : m.killed) {
+		k += (frame - p.first <= FRAMES_PER_SEC * 180) ? p.second : 0.f;
+	}
+	for (auto& p : m.lost) {
+		l += (frame - p.first <= FRAMES_PER_SEC * 180) ? p.second : 0.f;
+	}
+	*kill3 = k;
+	*lost3 = l;
+	*leakAgo = (m.lastRealLeak < 0) ? 1e9f : (frame - m.lastRealLeak) / float(FRAMES_PER_SEC);
+}
+
+static void BarbAirHit(CCircuitAI* c, CCircuitUnit* unit, CWeaponDef* wd)  // batch16f remember what hit an endgame aircraft
+{
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	if ((wd != nullptr) && (m.airIds.count(unit->GetId()) > 0)) {
+		m.airLastWpn[unit->GetId()] = std::string(wd->GetDef()->GetName());
+	}
+}
+
+static void BarbAirEndKill(CCircuitAI* c, int attackerId, CEnemyInfo* e)  // batch16 an air-endgame aircraft killed something
+{
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	if (m.airIds.count(attackerId) == 0) {
+		return;
+	}
+	CCircuitDef* d = e->GetCircuitDef();
+	m.airKillN++;
+	m.airKillV += (d != nullptr) ? d->GetCostM() : 0.f;
+	m.airKillsById[attackerId]++;  // batch16i
+	std::array<float, 5>& mx = m.airMix[m.airName[attackerId]];  // batch16e
+	mx[3] += 1.f;
+	mx[4] += (d != nullptr) ? d->GetCostM() : 0.f;
+}
+
+// ---- batch15 [PROJECT] state - REMOVE BEFORE UPSTREAM
+struct SBarbProject {
+	int phase = 0;  // 0 idle, 1 save, 2 build plant, 3 bombers, 4 strike
+	int id = 0, start = 0, phaseStart = 0, nextCheck = 0, cooldownUntil = 0, saveLimit = 0, focus = -1, aaAtStart = 0;
+	float need = 0.f, target = 0.f, conf = 0.f, bar = 0.5f, killV = 0.f, lostV = 0.f;
+	int killN = 0, lostN = 0, plantId = -1;
+	CCircuitDef* plantDef = nullptr;
+	CCircuitDef* bomberDef = nullptr;
+	std::set<int> preBombers, bombers;
+	bool hold = false;  // batch15d: base under threat -> ground factories run again
+	std::set<int> vets;  // batch15d: every project bomber ever built (lifetime score)
+	float vetKillV = 0.f, vetLostV = 0.f;
+	int vetKillN = 0, vetLostN = 0, nextTally = 0;
+};
+static std::map<int, SBarbProject> barbProject;  // per skirmishAIId
+
+static void BarbProjectKill(CCircuitAI* c, int attackerId, CEnemyInfo* e)  // our project bomber killed something
+{
+	auto it = barbProject.find(c->GetSkirmishAIId());
+	if (it == barbProject.end()) {
+		return;
+	}
+	CCircuitDef* d = e->GetCircuitDef();
+	const float v = (d != nullptr) ? d->GetCostM() : 0.f;
+	if (it->second.vets.count(attackerId) > 0) {  // batch15d lifetime
+		it->second.vetKillN++;
+		it->second.vetKillV += v;
+	}
+	if ((it->second.phase < 3) || (it->second.bombers.count(attackerId) == 0)) {
+		return;
+	}
+	it->second.killN++;
+	it->second.killV += v;
+}
 
 static bool BarbIsArmy(const CCircuitDef* d)
 {
@@ -205,6 +314,79 @@ static void BarbMeasureLoss(CCircuitAI* c, CCircuitUnit* unit, CEnemyInfo* attac
 	const AIFloat3 pos = unit->GetPos(frame);
 	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
 	m.lost.emplace_back(frame, v);
+	{  // batch16k [SCREEN] screen losses
+		auto sit = barbScreen.find(c->GetSkirmishAIId());
+		if ((sit != barbScreen.end()) && (std::find(sit->second.ids.begin(), sit->second.ids.end(), unit->GetId()) != sit->second.ids.end())) {
+			sit->second.lostN++;
+			sit->second.lostV += v;
+		}
+	}
+	if (m.airIds.count(unit->GetId()) > 0) {  // batch16 [AIR END TALLY]
+		m.airLostN++;
+		m.airLostV += v;
+		std::array<float, 5>& mx = m.airMix[m.airName[unit->GetId()]];  // batch16e
+		mx[1] += 1.f;
+		mx[2] += v;
+		CCircuitDef* ad = (attacker != nullptr) ? attacker->GetCircuitDef() : nullptr;
+		const auto lw = m.airLastWpn.find(unit->GetId());  // batch16f unseen attacker -> weapon name
+		std::array<float, 2>& kr = m.airKillers[(ad != nullptr) ? std::string(ad->GetDef()->GetName())
+				: ((lw != m.airLastWpn.end()) ? ("w:" + lw->second) : std::string("?"))];
+		kr[0] += 1.f;
+		kr[1] += v;
+		if (cd->IsRoleBomber() || (cd->IsAttacker() && !cd->IsRoleAA() && !cd->IsRoleScout() && !cd->IsBuilder())) {  // batch16i [BOMB LOG]
+			static const char* ftName[] = {"rally", "guard", "defend", "scout", "raid", "attack", "bomb", "melee", "arty", "aa", "ah", "support", "super"};
+			IUnitTask* t = unit->GetTask();
+			std::string task = "other", tgt = "none";
+			AIFloat3 tPos(-1.f, 0.f, 0.f);
+			if ((t != nullptr) && (t->GetType() == IUnitTask::Type::FIGHTER)) {
+				IFighterTask* ft = static_cast<IFighterTask*>(t);
+				const int fti = static_cast<int>(ft->GetFightType());
+				task = ((fti >= 0) && (fti < 13)) ? ftName[fti] : "?";
+				CEnemyInfo* te = ft->GetTarget();
+				if (te != nullptr) {
+					tPos = te->GetPos();
+					tgt = (te->GetCircuitDef() != nullptr) ? std::string(te->GetCircuitDef()->GetDef()->GetName()) : std::string("unknown");
+				} else if (ft->GetPosition().x >= 0.f) {
+					tPos = ft->GetPosition();
+					tgt = "area";
+				}
+			} else if (t != nullptr) {
+				task = (t->GetType() == IUnitTask::Type::RETREAT) ? "retreat" : (t->GetType() == IUnitTask::Type::IDLE) ? "idle" : "other";
+			}
+			const AIFloat3& home = c->GetSetupManager()->GetBasePos();
+			const float dT = (tPos.x >= 0.f) ? pos.distance2D(tPos) : -1.f;
+			const float dB = pos.distance2D(home);
+			const char* phase = ((dT >= 0.f) && (dT < 500.f)) ? "target" : (dB < 1200.f) ? "home" : "route";
+			const std::string un(cd->GetDef()->GetName());
+			const std::string killer = (ad != nullptr) ? std::string(ad->GetDef()->GetName())
+					: ((lw != m.airLastWpn.end()) ? ("w:" + lw->second) : std::string("?"));
+			c->LOG("[BOMB LOG] ai=%d t=%d:%02d %s cost=%.0f phase=%s task=%s target=%s dTarget=%.0f dBase=%.0f targetFromBase=%.0f kills=%d killer=%s",
+					c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, un.c_str(), v, phase, task.c_str(), tgt.c_str(), dT, dB,
+					(tPos.x >= 0.f) ? tPos.distance2D(home) : -1.f, m.airKillsById[unit->GetId()], killer.c_str());
+			auto tit = m.airTrack.find(unit->GetId());  // batch16j [BOMB LOG2]
+			if (tit != m.airTrack.end()) {
+				const SBarbAirTrack& tr = tit->second;
+				const bool ret = (tr.retreatFrame >= 0), hasT = (tr.tgtFrame >= 0);
+				c->LOG("[BOMB LOG2] ai=%d %s lastTarget=%s lastTargetAgo=%d lastTargetFromBase=%.0f retreat=%d retreatSecs=%d retreatHp=%.0f retreatDBase=%.0f retreatDTarget=%.0f deathDLastTarget=%.0f deathDBase=%.0f",
+						c->GetSkirmishAIId(), un.c_str(), tr.tgt.c_str(), hasT ? (frame - tr.tgtFrame) / FRAMES_PER_SEC : -1,
+						hasT ? tr.tgtPos.distance2D(home) : -1.f, ret ? 1 : 0, ret ? (frame - tr.retreatFrame) / FRAMES_PER_SEC : -1,
+						ret ? tr.retreatHp * 100.f : -1.f, ret ? tr.retreatPos.distance2D(home) : -1.f,
+						(ret && hasT) ? tr.retreatPos.distance2D(tr.tgtPos) : -1.f, hasT ? pos.distance2D(tr.tgtPos) : -1.f, dB);
+				m.airTrack.erase(tit);
+			}
+		}
+	}
+	{  // batch15 [PROJECT] project bomber lost
+		auto pit = barbProject.find(c->GetSkirmishAIId());
+		if ((pit != barbProject.end()) && (pit->second.bombers.count(unit->GetId()) > 0)) {
+			pit->second.lostN++;
+			pit->second.lostV += v;
+		}
+		if ((pit != barbProject.end()) && (pit->second.vets.count(unit->GetId()) > 0)) {  // batch15d lifetime
+			pit->second.vetLostN++;
+			pit->second.vetLostV += v;
+		}
+	}
 	std::array<float, 4>& r = m.opp[BarbGuessOwner(c, attacker, pos)];
 	r[2] += 1.f;
 	r[3] += v;
@@ -396,6 +578,1209 @@ static void BarbLeakRelease(CCircuitAI* c, SBarbLeak& l)  // [LEAK RESP] back to
 	l.respIds.clear();
 }
 
+// ---- batch15 [PROJECT] T1 air strike
+bool BarbProjectPause(CCircuitAI* c)  // FactoryManager.cpp: ground factories wait while a project saves and builds
+{
+	auto it = barbProject.find(c->GetSkirmishAIId());
+	return (it != barbProject.end()) && (it->second.phase >= 1) && (it->second.phase <= 3) && !it->second.hold;  // batch15d
+}
+
+static bool BarbIsAirPlant(CCircuitAI* c, CCircuitDef* d)  // static builder that can make a bomber
+{
+	static std::map<std::pair<int, int>, bool> cache;
+	const std::pair<int, int> key(c->GetSkirmishAIId(), d->GetId());
+	auto it = cache.find(key);
+	if (it != cache.end()) {
+		return it->second;
+	}
+	bool res = false;
+	if (!d->IsMobile() && d->IsBuilder()) {
+		for (CCircuitDef& o : c->GetCircuitDefs()) {
+			if (o.IsAbleToFly() && o.IsRoleBomber() && d->CanBuild(&o)) {
+				res = true;
+				break;
+			}
+		}
+	}
+	cache[key] = res;
+	return res;
+}
+
+static bool BarbPickAirPlant(CCircuitAI* c, int frame, CCircuitDef*& plant, CCircuitDef*& bomber)
+{
+	plant = bomber = nullptr;
+	std::set<CCircuitDef*> builders;
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if (d->IsMobile() && d->IsBuilder()) {
+			builders.insert(d);
+		}
+	}
+	float best = 1e9f;
+	for (CCircuitDef& d : c->GetCircuitDefs()) {
+		if (d.IsMobile() || !d.IsAvailable(frame) || (d.GetCostM() >= best) || !BarbIsAirPlant(c, &d)) {
+			continue;
+		}
+		bool canBuild = false;
+		for (CCircuitDef* b : builders) {
+			if (b->CanBuild(&d)) {
+				canBuild = true;
+				break;
+			}
+		}
+		if (!canBuild) {
+			continue;
+		}
+		CCircuitDef* bb = nullptr;
+		for (CCircuitDef& o : c->GetCircuitDefs()) {
+			if (o.IsAbleToFly() && o.IsRoleBomber() && d.CanBuild(&o) && o.IsAvailable(frame)
+				&& ((bb == nullptr) || (o.GetCostM() < bb->GetCostM())))
+			{
+				bb = &o;
+			}
+		}
+		if (bb != nullptr) {
+			best = d.GetCostM();
+			plant = &d;
+			bomber = bb;
+		}
+	}
+	return plant != nullptr;
+}
+
+static int BarbKnownAA(CCircuitAI* c, int allyTeam)
+{
+	int n = 0;
+	for (auto& kv : c->GetEnemyInfos()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if ((d != nullptr) && (kv.second->GetAllyTeam() == allyTeam) && !d->IsAbleToFly() && d->IsAttacker() && d->HasSurfToAir()) {
+			++n;
+		}
+	}
+	return n;
+}
+
+static void BarbProjectTick(CCircuitAI* c, SBarbMeasure& m, int frame)
+{
+	if (BarbOffAI(c, "BARB_NO_PROJECT") || (getenv("BARB_AIRSTRIKE") == nullptr)) {  // batch15f air strike off unless BARB_AIRSTRIKE is set
+		return;
+	}
+	const int ai = c->GetSkirmishAIId();
+	SBarbProject& p = barbProject[ai];
+	if (!p.vets.empty() && (frame >= p.nextTally)) {  // batch15d [PROJECT TALLY] lifetime score of project bombers
+		p.nextTally = frame + FRAMES_PER_SEC * 120;
+		int alive = 0;
+		for (int id : p.vets) {
+			alive += (c->GetTeamUnit(id) != nullptr) ? 1 : 0;
+		}
+		c->LOG("[PROJECT TALLY] ai=%d t=%d:%02d bombers=%d alive=%d killed=%d/%.0f lost=%d/%.0f", ai, frame / 1800,
+				frame % 1800 / 30, (int)p.vets.size(), alive, p.vetKillN, p.vetKillV, p.vetLostN, p.vetLostV);
+	}
+	const int min = frame / (FRAMES_PER_SEC * 60);
+	const int sec = (frame - p.phaseStart) / FRAMES_PER_SEC;
+	CEconomyManager* em = c->GetEconomyManager();
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	bool leak = false;
+	for (const SBarbLeak& l : m.leaks) {
+		leak |= (l.ownNear <= 0.f) && (frame - l.lastHit < FRAMES_PER_SEC * 10);
+	}
+	auto setPhase = [&](int ph) {
+		p.phase = ph;
+		p.phaseStart = frame;
+	};
+	auto finish = [&](const char* how, const char* reason) {
+		const bool ok = (p.phase == 4) && (p.killV >= p.lostV) && (p.killN > 0);
+		if (p.phase == 4) {
+			p.bar = ok ? std::max(0.5f, p.bar - 0.05f) : std::min(0.8f, p.bar + 0.1f);
+		}
+		c->LOG("[PROJECT] ai=%d id=%d t=%d:%02d %s phase=%d reason=%s dur=%d bombers=%d lost=%d/%.0f killed=%d/%.0f score=%s bar=%.2f",
+				ai, p.id, frame / 1800, frame % 1800 / 30, how, p.phase, reason, (frame - p.start) / FRAMES_PER_SEC,
+				(int)p.bombers.size(), p.lostN, p.lostV, p.killN, p.killV, (p.phase == 4) ? (ok ? "ok" : "fail") : "-", p.bar);
+		p.phase = 0;
+		p.hold = false;  // batch15d
+		p.cooldownUntil = frame + FRAMES_PER_SEC * 300;
+		p.bombers.clear();
+		p.preBombers.clear();
+	};
+	if ((p.phase >= 1) && (p.phase <= 3)) {  // guards while factories are paused
+		const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
+		const bool threat = hs.rebuild || ((hs.threat > 150.f) && (hs.army < hs.threat));
+		if (p.phase == 1) {  // saving: a threat to the base or low confidence cancels (batch15e: a leak only holds)
+			const char* why = threat ? "threat" : ((m.lastConf >= 0.f) && (m.lastConf < 0.3f)) ? "confidence" : nullptr;
+			if (why != nullptr) {
+				finish("ABORT", why);
+				return;
+			}
+		}
+		const bool h = (p.phase == 1) ? leak : threat;  // batch15e
+		if (h != p.hold) {  // factories run again while it lasts; the project carries on afterwards
+			p.hold = h;
+			c->LOG("[PROJECT] ai=%d id=%d t=%d:%02d HOLD %s phase=%d", ai, p.id, frame / 1800, frame % 1800 / 30,
+					h ? ((p.phase == 1) ? "on (leak, factories resume)" : "on (base under threat, factories resume)") : "off", p.phase);
+		}
+	}
+	switch (p.phase) {
+		case 0: {
+			if ((frame < p.nextCheck) || (frame < p.cooldownUntil) || (min < 8) || (min >= 25)) {
+				return;
+			}
+			p.nextCheck = frame + FRAMES_PER_SEC * 10;
+			if ((m.lastConf < p.bar) || (m.prevConf < p.bar) || leak || (em->GetAvgMetalIncome() < 15.f)) {
+				return;
+			}
+			const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
+			if (hs.rebuild || ((hs.threat > 150.f) && (hs.army < hs.threat))) {
+				return;
+			}
+			for (auto& kv : c->GetTeamUnits()) {
+				if (BarbIsAirPlant(c, kv.second->GetCircuitDef())) {
+					return;  // v1: only when we have no air plant yet
+				}
+			}
+			COpponentHeatMap* hm = c->GetMapManager()->GetHeatMap();
+			float fdist = -1.f;
+			p.focus = (hm != nullptr) ? hm->GetFocusOpponent(base, &fdist) : -1;
+			if (p.focus < 0) {
+				return;
+			}
+			p.aaAtStart = BarbKnownAA(c, p.focus);
+			if ((p.aaAtStart > 3) || !BarbPickAirPlant(c, frame, p.plantDef, p.bomberDef)) {
+				return;
+			}
+			p.id++;
+			p.start = frame;
+			p.conf = m.lastConf;
+			p.need = p.plantDef->GetCostM() + 6.f * p.bomberDef->GetCostM();
+			p.target = std::min(p.plantDef->GetCostM() + 2.f * p.bomberDef->GetCostM(), 0.8f * em->GetMetalStore());  // batch15c plant + 2 bombers, the rest from income
+			p.saveLimit = FRAMES_PER_SEC * (int)(60.f + 240.f * std::min(1.f, p.conf));
+			p.killV = p.lostV = 0.f;
+			p.killN = p.lostN = 0;
+			p.plantId = -1;
+			setPhase(1);
+			const std::string pn(p.plantDef->GetDef()->GetName()), bn(p.bomberDef->GetDef()->GetName());
+			c->LOG("[PROJECT] ai=%d id=%d t=%d:%02d START type=airstrike plant=%s bomber=%s need=%.0f target=%.0f metal=%.0f conf=%.2f bar=%.2f focus=%d focusAA=%d income=%.1f saveLimit=%d",
+					ai, p.id, frame / 1800, frame % 1800 / 30, pn.c_str(), bn.c_str(), p.need, p.target, em->GetMetalCur(),
+					p.conf, p.bar, p.focus, p.aaAtStart, em->GetAvgMetalIncome(), p.saveLimit / FRAMES_PER_SEC);
+			break;
+		}
+		case 1: {
+			if (em->GetMetalCur() >= p.target) {
+				CFactoryManager* fm = c->GetFactoryManager();
+				CCircuitDef* repr = fm->GetRepresenter(p.plantDef);
+				c->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::NOW, p.plantDef, base,  // batch15b NOW
+						(repr != nullptr) ? repr : p.bomberDef));
+				c->LOG("[PROJECT] ai=%d id=%d t=%d:%02d BUILD saved=%.0f in %d s", ai, p.id, frame / 1800, frame % 1800 / 30,
+						em->GetMetalCur(), sec);
+				setPhase(2);
+			} else if (frame - p.phaseStart > p.saveLimit) {
+				finish("ABORT", "save-timeout");
+			}
+			break;
+		}
+		case 2: {
+			for (auto& kv : c->GetTeamUnits()) {
+				CCircuitUnit* u = kv.second;
+				if ((u->GetCircuitDef() == p.plantDef) && u->IsFinished()) {
+					p.plantId = u->GetId();
+					p.preBombers.clear();
+					for (auto& kv2 : c->GetTeamUnits()) {
+						if (kv2.second->GetCircuitDef()->IsRoleBomber()) {
+							p.preBombers.insert(kv2.first);
+						}
+					}
+					const AIFloat3& pos = u->GetPos(frame);
+					for (int i = 0; i < 6; ++i) {
+						c->GetFactoryManager()->Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::FIREPOWER,
+								CRecruitTask::Priority::NOW, p.bomberDef, pos, 64.f));
+					}
+					c->LOG("[PROJECT] ai=%d id=%d t=%d:%02d BOMBERS plant up after %d s, 6 ordered", ai, p.id, frame / 1800,
+							frame % 1800 / 30, sec);
+					setPhase(3);
+					return;
+				}
+			}
+			if (frame - p.phaseStart > FRAMES_PER_SEC * 300) {  // batch15b 180 -> 300 s
+				int frames = 0;
+				for (auto& kv : c->GetTeamUnits()) {
+					frames += (kv.second->GetCircuitDef() == p.plantDef) ? 1 : 0;
+				}
+				finish("ABORT", (frames > 0) ? "build-timeout-started" : "build-timeout-never-started");
+			}
+			break;
+		}
+		case 3: {
+			for (auto& kv : c->GetTeamUnits()) {
+				CCircuitUnit* u = kv.second;
+				if (u->GetCircuitDef()->IsRoleBomber() && u->IsFinished() && (p.preBombers.count(kv.first) == 0)) {
+					p.bombers.insert(kv.first);
+					p.vets.insert(kv.first);  // batch15d
+				}
+			}
+			const int n = (int)p.bombers.size();
+			if ((n >= 6) || ((sec > 150) && (n >= 2))) {
+				p.aaAtStart = BarbKnownAA(c, p.focus);
+				c->LOG("[PROJECT] ai=%d id=%d t=%d:%02d STRIKE bombers=%d after %d s, focusAA=%d", ai, p.id, frame / 1800,
+						frame % 1800 / 30, n, sec, p.aaAtStart);
+				setPhase(4);
+			} else if (sec > 240) {
+				finish("END", "no-bombers");
+			}
+			break;
+		}
+		case 4: {
+			const int n = (int)p.bombers.size();
+			if (sec > 180) {
+				finish("END", "time");
+			} else if ((n > 0) && (p.lostN * 2 >= n)) {
+				finish("END", "half-lost");
+			} else if ((sec > 60) && (p.lostN >= 2) && (p.lostV > p.killV)) {
+				finish("END", "losing");
+			} else if ((frame % (FRAMES_PER_SEC * 10) < FRAMES_PER_SEC) && (BarbKnownAA(c, p.focus) >= p.aaAtStart + 2)) {
+				finish("END", "new-aa");
+			}
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+// ---- batch16k [SCREEN] fighters/scouts fly ahead of a bomber strike to soak the AA
+void BarbScreenRequest(CCircuitAI* c, const AIFloat3& from, const AIFloat3& to, int bombers)  // BombTask.cpp
+{
+	if (BarbOffAI(c, "BARB_NO_SCREEN") || !c->GetEnemyManager()->IsAirEndgame()) {
+		return;
+	}
+	const int ai = c->GetSkirmishAIId();
+	const int frame = c->GetLastFrame();
+	SBarbScreen& s = barbScreen[ai];
+	if (s.until > frame) {
+		if (s.to.SqDistance2D(to) < SQUARE(2500.f)) {  // batch16l same strike: follow the bombers' latest aim
+			s.to = to;
+			s.until = frame + FRAMES_PER_SEC * 20;
+		}
+		return;  // one screen at a time
+	}
+	if (frame - s.lastStart < FRAMES_PER_SEC * 10) {
+		return;
+	}
+	s.lastStart = frame;
+	const AIFloat3& home = c->GetSetupManager()->GetBasePos();  // batch16l
+	const int need = std::max(4, std::min(16, bombers * 2));
+	std::vector<std::pair<float, CCircuitUnit*>> cand;
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitUnit* u = kv.second;
+		CCircuitDef* d = u->GetCircuitDef();
+		if (!d->IsAbleToFly() || !(d->IsRoleAA() || d->IsRoleScout()) || d->IsBuilder() || u->GetUnit()->IsBeingBuilt()) {
+			continue;
+		}
+		IUnitTask* t = u->GetTask();
+		if ((t == nullptr) || (t->GetType() == IUnitTask::Type::RETREAT) || (t->GetType() == IUnitTask::Type::PLAYER)
+			|| (u->GetHealthPercent() < 0.6f))
+		{
+			continue;
+		}
+		const AIFloat3 up = u->GetPos(frame);
+		const float sq = up.SqDistance2D(from);
+		if ((sq < SQUARE(2500.f)) || (up.SqDistance2D(home) < SQUARE(2500.f))) {  // batch16l: near the group or at home
+			cand.push_back(std::make_pair(sq, u));
+		}
+	}
+	if (cand.size() < 2) {
+		c->LOG("[SCREEN] ai=%d t=%d:%02d NONE bombers=%d (no fighters/scouts near the group or home)", ai, frame / 1800, frame % 1800 / 30, bombers);
+		return;
+	}
+	std::sort(cand.begin(), cand.end(), [](const std::pair<float, CCircuitUnit*>& a, const std::pair<float, CCircuitUnit*>& b) {
+		return a.first < b.first;
+	});
+	int nAA = 0, nScout = 0;
+	s.ids.clear();
+	for (auto& cu : cand) {
+		if ((int)s.ids.size() >= need) {
+			break;
+		}
+		CCircuitUnit* u = cu.second;
+		u->GetTask()->GetManager()->AssignPlayerTask(u);
+		TRY_UNIT(c, u,
+			u->CmdFightTo(to, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, frame + FRAMES_PER_SEC * 60);
+			u->CmdWantedSpeed(NO_SPEED_LIMIT);
+		)
+		s.ids.push_back(u->GetId());
+		if (u->GetCircuitDef()->IsRoleAA()) {
+			++nAA;
+		} else {
+			++nScout;
+		}
+	}
+	s.to = to;
+	s.from = from;
+	s.until = frame + FRAMES_PER_SEC * 20;
+	s.lastOrder = frame;
+	s.bombers = bombers;
+	s.sentNow = (int)s.ids.size();
+	s.lostN = 0;
+	s.lostV = 0.f;
+	c->LOG("[SCREEN] ai=%d t=%d:%02d START bombers=%d screen=%d (fighters %d, scouts %d) dist=%.0f candidates=%d", ai, frame / 1800,
+			frame % 1800 / 30, bombers, s.sentNow, nAA, nScout, from.distance2D(to), (int)cand.size());
+}
+
+void BarbScreenDepart(CCircuitAI* c, const AIFloat3& from, const AIFloat3& to, int bombers)  // BombTask.cpp batch16l
+{
+	if (to.SqDistance2D(c->GetSetupManager()->GetBasePos()) > SQUARE(3000.f)) {  // heading out, not roaming at home
+		BarbScreenRequest(c, from, to, bombers);
+	}
+}
+
+// ---- batch16l [TARGET CMP] log only: what the bombers engage vs the best-value target the same group could take on
+static std::map<int, int> barbCmpNext;
+void BarbTargetCompare(CCircuitAI* c, CCircuitUnit* leader, CEnemyInfo* target, float maxPower, int bombers)  // BombTask.cpp
+{
+	const int ai = c->GetSkirmishAIId();
+	const int frame = c->GetLastFrame();
+	int& next = barbCmpNext[ai];
+	if ((frame < next) || (leader == nullptr) || (target == nullptr) || BarbOffAI(c, "BARB_NO_TARGET_CMP")) {
+		return;
+	}
+	next = frame + FRAMES_PER_SEC * 20;
+	struct SCell {
+		float v = 0.f, top = -1.f;
+		AIFloat3 pos;
+		std::string name;
+	};
+	const float R = 250.f;
+	const AIFloat3 tPos = target->GetPos();
+	float actualV = 0.f;
+	std::map<std::pair<int, int>, SCell> cells;
+	for (auto& kv : c->GetEnemyInfos()) {
+		CEnemyInfo* e = kv.second;
+		CCircuitDef* d = e->GetCircuitDef();
+		if (e->IsHidden() || (d == nullptr) || d->IsAbleToFly()) {
+			continue;
+		}
+		const AIFloat3 p = e->GetPos();
+		const float cost = d->GetCostM();
+		if (p.SqDistance2D(tPos) < SQUARE(R)) {
+			actualV += cost;
+		}
+		SCell& cl = cells[std::make_pair((int)(p.x / R), (int)(p.z / R))];
+		cl.v += cost;
+		if (cost > cl.top) {
+			cl.top = cost;
+			cl.pos = p;
+			cl.name = d->GetDef()->GetName();
+		}
+	}
+	CThreatMap* tm = c->GetThreatMap();
+	const AIFloat3 lPos = leader->GetPos(frame);
+	const float tDist = lPos.distance2D(tPos);
+	const SCell* best = nullptr;
+	const SCell* nearC = nullptr;
+	float bestThr = 0.f, nearThr = 0.f;
+	int eligible = 0;
+	for (auto& kv : cells) {
+		const SCell& cl = kv.second;
+		const float thr = tm->GetThreatAt(leader, cl.pos);
+		if (thr >= maxPower) {
+			continue;
+		}
+		++eligible;
+		if ((best == nullptr) || (cl.v > best->v)) {
+			best = &cl;
+			bestThr = thr;
+		}
+		if ((lPos.SqDistance2D(cl.pos) < SQUARE(tDist + 1500.f)) && ((nearC == nullptr) || (cl.v > nearC->v))) {
+			nearC = &cl;
+			nearThr = thr;
+		}
+	}
+	const std::string an = (target->GetCircuitDef() != nullptr) ? std::string(target->GetCircuitDef()->GetDef()->GetName()) : std::string("unknown");
+	const float ac = (target->GetCircuitDef() != nullptr) ? target->GetCircuitDef()->GetCostM() : 0.f;
+	c->LOG("[TARGET CMP] ai=%d t=%d:%02d bombers=%d power=%.0f actual=%s cost=%.0f value=%.0f threat=%.0f dist=%.0f"
+			" | best=%s value=%.0f threat=%.0f dist=%.0f | bestNear=%s value=%.0f threat=%.0f dist=%.0f | cells=%d eligible=%d",
+			ai, frame / 1800, frame % 1800 / 30, bombers, maxPower, an.c_str(), ac, actualV, tm->GetThreatAt(leader, tPos), tDist,
+			(best != nullptr) ? best->name.c_str() : "none", (best != nullptr) ? best->v : 0.f, bestThr,
+			(best != nullptr) ? lPos.distance2D(best->pos) : -1.f,
+			(nearC != nullptr) ? nearC->name.c_str() : "none", (nearC != nullptr) ? nearC->v : 0.f, nearThr,
+			(nearC != nullptr) ? lPos.distance2D(nearC->pos) : -1.f, (int)cells.size(), eligible);
+}
+
+// ---- batch16o [OBJECTIVE] bombers go for economy/production/commanders; [DISRUPT] what dies near our strikes
+static float BarbObjClass(CCircuitAI* c, CCircuitDef* d, int* cls)  // weight; cls 1 conv 2 fusion 3 energy 4 nano 5 mex 6 factory 7 com
+{
+	*cls = 0;
+	if ((d == nullptr) || d->IsAbleToFly()) {
+		return 0.f;
+	}
+	const std::string n(d->GetDef()->GetName());
+	auto has = [&n](const char* s) { return n.find(s) != std::string::npos; };
+	if ((n == "armcom") || (n == "corcom") || (n == "legcom")) { *cls = 7; return 2.f; }
+	if (d->IsMobile()) {
+		return 0.f;
+	}
+	if (has("fus")) { *cls = 2; return 3.f; }
+	if (has("makr") || has("mmkr")) { *cls = 1; return 2.f; }
+	if (has("nanotc")) { *cls = 4; return 2.f; }
+	if ((n == "armwin") || (n == "corwin") || has("wint2") || has("solar") || has("advsol") || has("geo") || has("tide")) { *cls = 3; return 1.f; }
+	if (has("mex") || has("moho")) { *cls = 5; return 1.f; }
+	if (c->GetFactoryManager()->GetFactoryDef(d) != nullptr) { *cls = 6; return 1.5f; }
+	return 0.f;
+}
+struct SBarbObjCell {
+	float v = 0.f, top = -1.f;
+	AIFloat3 pos;
+	int id = -1, cls = 0;
+};
+struct SBarbObj {
+	int next = 0, nextLog = 0;
+	std::vector<SBarbObjCell> top;  // best cells, value descending
+	std::deque<std::pair<int, AIFloat3>> strikes;  // [DISRUPT] recent engage spots
+	std::array<float, 8> n{}, v{};  // [DISRUPT] by class
+	int nextDisruptLog = FRAMES_PER_SEC * 120;
+	std::map<int, int> lastHit;  // batch16p bomber id -> frame of its last hit
+	std::map<CCircuitDef*, std::array<float, 2>> dmg;  // batch16p bomber type -> {passes, damage}
+};
+static std::map<int, SBarbObj> barbObj;
+// batch16p: damage one bomber deals per pass, learned from our own strikes (prior 600 weighs as 2 passes)
+#define BARB_BOMB_PRIOR 600.f
+static float BarbBombEst(SBarbObj& o, CCircuitDef* d)
+{
+	auto it = o.dmg.find(d);
+	const float n = (it != o.dmg.end()) ? it->second[0] : 0.f;
+	const float v = (it != o.dmg.end()) ? it->second[1] : 0.f;
+	return (v + BARB_BOMB_PRIOR * 2.f) / (n + 2.f);
+}
+static void BarbBombDamage(CCircuitAI* c, int attackerId, float damage)  // EnemyDamaged
+{
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	if ((damage <= 0.f) || (m.airIds.count(attackerId) == 0)) {
+		return;
+	}
+	CCircuitUnit* u = c->GetTeamUnit(attackerId);
+	if ((u == nullptr) || !u->GetCircuitDef()->IsRoleBomber()) {
+		return;
+	}
+	SBarbObj& o = barbObj[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	int& last = o.lastHit[attackerId];
+	std::array<float, 2>& s = o.dmg[u->GetCircuitDef()];
+	if (frame - last > FRAMES_PER_SEC * 3) {
+		s[0] += 1.f;  // a new pass
+	}
+	last = frame;
+	s[1] += damage;
+}
+// ---- batch16q [STRIKE RESULT] one targeting mode per bomber group, results per sortie
+struct SBarbStrike {
+	int mode = -1;
+	int open = -1;  // frame the open sortie first engaged, -1 = none
+	AIFloat3 pos;
+	std::string tgt, cls;
+	float hp = 0.f, eco = 0.f, ecoN = 0.f, all = 0.f;
+	int size = 0;
+	std::vector<std::pair<int, float>> ids;  // bombers at engage and their cost
+	const void* escTask = nullptr;  // batch17b [ESCORT] the wave we follow
+	int escPlan = 0, escId = -1, escN = 0;
+	AIFloat3 escPos;
+	int escNoWave = 0, escNoObj = 0, escGone = 0, escFar = 0;  // batch17c [ESCORT DIAG] why a package is not ready
+	float escMinD = -1.f;
+	int escT0 = -1;  // batch17d: frame the package became ready
+	float escD = -1.f;  // batch17d: last leader-to-objective distance
+	int aaN = 0, aaF = 0;  // batch17e [STRIKE AA] ground AA / fighters near the target at engage
+	float aaM = 0.f, aaT = 0.f, fM = 0.f, bombM = 0.f;
+};
+static std::map<std::pair<int, const void*>, SBarbStrike> barbStrike;
+static std::map<int, int> barbStrikeNext;
+static int BarbStrikeMode(CCircuitAI* c, const void* task)
+{
+	SBarbStrike& s = barbStrike[std::make_pair(c->GetSkirmishAIId(), task)];
+	if (s.mode < 0) {
+		s.mode = BarbOffAI(c, "BARB_NO_OBJECTIVE") ? 0
+				: ((getenv("BARB_ESCORT_TEST") != nullptr) ? (((barbStrikeNext[c->GetSkirmishAIId()]++ % 2) == 0) ? 3 : 1)  // batch17b
+				: ((getenv("BARB_STRIKE_ROTATE") != nullptr) ? (barbStrikeNext[c->GetSkirmishAIId()]++ % 3) : 1));  // batch16r: mode 1 for all
+	}
+	return s.mode;
+}
+
+static CEnemyInfo* BarbObjEval(CCircuitAI* c, CCircuitUnit* leader, const std::set<CCircuitUnit*>& units, float maxPower,
+		int* needOut, bool doLog, float riskMulIn)  // batch16p/q
+{
+	if ((leader == nullptr) || BarbOffAI(c, "BARB_NO_OBJECTIVE") || !c->GetEnemyManager()->IsAirEndgame()
+		|| !leader->GetCircuitDef()->HasSurfToLand())  // torpedo bombers keep BARb's choice
+	{
+		return nullptr;
+	}
+	const int ai = c->GetSkirmishAIId();
+	const int frame = c->GetLastFrame();
+	SBarbObj& o = barbObj[ai];
+	if (frame >= o.next) {  // rebuild the objective map
+		o.next = frame + FRAMES_PER_SEC * 5;
+		const float R = 300.f;
+		std::map<std::pair<int, int>, SBarbObjCell> cells;
+		for (auto& kv : c->GetEnemyInfos()) {
+			CEnemyInfo* e = kv.second;
+			if (e->IsHidden()) {
+				continue;
+			}
+			int cls;
+			const float w = BarbObjClass(c, e->GetCircuitDef(), &cls);
+			if (w <= 0.f) {
+				continue;
+			}
+			if ((cls != 1) && (cls != 3) && (getenv("BARB_OBJ_ALL") == nullptr)) {
+				continue;  // batch16r: only energy/converter clusters are worth the trip
+			}
+			const AIFloat3 p = e->GetPos();
+			if (p.y < -SQUARE_SIZE * 5) {
+				continue;  // under water
+			}
+			const float val = e->GetCircuitDef()->GetCostM() * w;
+			SBarbObjCell& cl = cells[std::make_pair((int)(p.x / R), (int)(p.z / R))];
+			cl.v += val;
+			if (val > cl.top) {
+				cl.top = val;
+				cl.pos = p;
+				cl.id = e->GetId();
+				cl.cls = cls;
+			}
+		}
+		o.top.clear();
+		for (auto& kv : cells) {
+			o.top.push_back(kv.second);
+		}
+		std::sort(o.top.begin(), o.top.end(), [](const SBarbObjCell& a, const SBarbObjCell& b) { return a.v > b.v; });
+		if (o.top.size() > 24) {
+			o.top.resize(24);
+		}
+	}
+	const float riskMul = riskMulIn;  // batch16q: set by the group's mode
+	CThreatMap* tm = c->GetThreatMap();
+	const AIFloat3 lPos = leader->GetPos(frame);
+	float groupDmg = 0.f;  // batch16p: what one pass of this group should deal
+	for (CCircuitUnit* u : units) {
+		groupDmg += BarbBombEst(o, u->GetCircuitDef());
+	}
+	const float perBomber = units.empty() ? BARB_BOMB_PRIOR : (groupDmg / units.size());
+	const SBarbObjCell* best = nullptr;  // best objective this group can destroy in one pass
+	CEnemyInfo* bestE = nullptr;
+	float bestScore = 0.f, bestThr = 0.f, bestHp = 0.f;
+	const SBarbObjCell* any = nullptr;  // best objective regardless of size
+	CEnemyInfo* anyE = nullptr;
+	float anyScore = 0.f, anyHp = 0.f;
+	for (const SBarbObjCell& cl : o.top) {
+		CEnemyInfo* e = c->GetEnemyInfo(cl.id);
+		if ((e == nullptr) || e->IsHidden() || (e->GetCircuitDef() == nullptr)
+			|| ((e->GetCircuitDef()->GetCategory() & leader->GetCircuitDef()->GetTargetCategory()) == 0))
+		{
+			continue;
+		}
+		const float thr = tm->GetThreatAt(leader, e->GetPos());
+		if (thr >= maxPower * riskMul) {
+			continue;
+		}
+		const float hp = (e->GetHealth() > 0.f) ? e->GetHealth() : e->GetCircuitDef()->GetHealth();
+		const float score = cl.v / (1.f + lPos.distance2D(e->GetPos()) / 6000.f);
+		if (score > anyScore) {
+			anyScore = score;
+			any = &cl;
+			anyE = e;
+			anyHp = hp;
+		}
+		if ((groupDmg >= 1.2f * hp) && (score > bestScore)) {
+			bestScore = score;
+			best = &cl;
+			bestE = e;
+			bestThr = thr;
+			bestHp = hp;
+		}
+	}
+	if (needOut != nullptr) {
+		*needOut = (anyE != nullptr) ? (int)std::ceil(1.2f * anyHp / std::max(perBomber, 1.f)) : 0;
+	}
+	if (doLog && (anyE != nullptr) && (frame >= o.nextLog)) {
+		o.nextLog = frame + FRAMES_PER_SEC * 10;
+		static const char* cn[] = {"-", "converter", "fusion", "energy", "nano", "mex", "factory", "commander"};
+		const std::string an(anyE->GetCircuitDef()->GetDef()->GetName());
+		const std::string bn = (bestE != nullptr) ? std::string(bestE->GetCircuitDef()->GetDef()->GetName()) : std::string("none");
+		c->LOG("[OBJECTIVE] ai=%d t=%d:%02d PICK %s (%s) hp=%.0f threat=%.0f limit=%.0f | top %s (%s) hp=%.0f | group=%d dmg=%.0f",
+				ai, frame / 1800, frame % 1800 / 30, bn.c_str(), (best != nullptr) ? cn[best->cls] : "-", bestHp, bestThr,
+				maxPower * riskMul, an.c_str(), cn[any->cls], anyHp, (int)units.size(), groupDmg);
+	}
+	return bestE;
+}
+
+// batch17b [ESCORT] is the wave we follow at our objective yet? (re)plans every 5 s
+static float BarbEscEnv(const char* k, float def)  // batch17c
+{
+	const char* v = getenv(k);
+	return (v != nullptr) ? (float)atof(v) : def;
+}
+
+static bool BarbEscortReady(CCircuitAI* c, const void* task, CCircuitUnit* leader, const std::set<CCircuitUnit*>& units)
+{
+	const int ai = c->GetSkirmishAIId();
+	SBarbStrike& s = barbStrike[std::make_pair(ai, task)];
+	const int frame = c->GetLastFrame();
+	s.escD = -1.f;  // batch17d
+	const std::set<IFighterTask*>& tasks = c->GetMilitaryManager()->GetTasks(IFighterTask::FightType::ATTACK);
+	ISquadTask* wave = nullptr;
+	for (IFighterTask* t : tasks) {
+		if ((const void*)t == s.escTask) {
+			wave = static_cast<ISquadTask*>(t);
+		}
+	}
+	const bool sticky = (BarbEscEnv("BARB_ESCORT_STICKY", 1.f) != 0.f);  // batch17d: keep a live objective
+	if ((frame >= s.escPlan) && ((wave == nullptr) || (s.escId < 0) || (c->GetEnemyInfo(s.escId) == nullptr) || !sticky)) {
+		s.escPlan = frame + FRAMES_PER_SEC * 5;
+		const AIFloat3& home = c->GetSetupManager()->GetBasePos();
+		const int minWave = (getenv("BARB_ESCORT_MIN") != nullptr) ? std::max(1, atoi(getenv("BARB_ESCORT_MIN"))) : 4;  // batch17d: was 8
+		ISquadTask* best = nullptr;
+		AIFloat3 bestT;
+		size_t bestN = 0;
+		for (IFighterTask* t : tasks) {
+			ISquadTask* sq = static_cast<ISquadTask*>(t);
+			if (sq->GetLeader() == nullptr) {
+				continue;
+			}
+			const AIFloat3 tgt = (sq->GetTarget() != nullptr) ? sq->GetTarget()->GetPos() : sq->GetPosition();
+			const size_t n = sq->GetAssignees().size();
+			if ((tgt.x < 0.f) || (tgt.SqDistance2D(home) < SQUARE(3000.f)) || ((int)n < minWave) || (n <= bestN)) {
+				continue;
+			}
+			best = sq;
+			bestT = tgt;
+			bestN = n;
+		}
+		s.escTask = best;
+		s.escId = -1;
+		s.escN = (int)bestN;
+		if (best == nullptr) {
+			s.escNoWave++;  // batch17c
+			return false;
+		}
+		wave = best;
+		SBarbObj& o = barbObj[ai];
+		float groupDmg = 0.f;
+		for (CCircuitUnit* u : units) {
+			groupDmg += BarbBombEst(o, u->GetCircuitDef());
+		}
+		std::map<std::pair<int, int>, std::pair<float, CEnemyInfo*>> cells;
+		for (auto& kv : c->GetEnemyInfos()) {
+			CEnemyInfo* e = kv.second;
+			CCircuitDef* d = e->GetCircuitDef();
+			if (e->IsHidden() || (d == nullptr) || (e->GetPos().SqDistance2D(bestT) > SQUARE(BarbEscEnv("BARB_ESCORT_OBJR", 3000.f)))) {  // batch17c/d
+				continue;
+			}
+			int cls;
+			BarbObjClass(c, d, &cls);
+			if ((cls != 1) && (cls != 3)) {
+				continue;
+			}
+			const AIFloat3& p = e->GetPos();
+			auto& cl = cells[std::make_pair((int)(p.x / 300.f), (int)(p.z / 300.f))];
+			cl.first += d->GetCostM();
+			const float hp = (e->GetHealth() > 0.f) ? e->GetHealth() : d->GetHealth();
+			if ((groupDmg >= 1.2f * hp) && ((cl.second == nullptr) || (d->GetCostM() > cl.second->GetCircuitDef()->GetCostM()))) {
+				cl.second = e;
+			}
+		}
+		float bestV = 0.f;
+		for (auto& kv : cells) {
+			if ((kv.second.second != nullptr) && (kv.second.first > bestV)) {
+				bestV = kv.second.first;
+				s.escId = kv.second.second->GetId();
+				s.escPos = kv.second.second->GetPos();
+			}
+		}
+	}
+	if ((wave == nullptr) || (s.escId < 0)) {
+		if (wave == nullptr) {  // batch17d: count a vanished wave as noWave
+			s.escNoWave++;
+		} else {
+			s.escNoObj++;  // batch17c
+		}
+		return false;
+	}
+	if (c->GetEnemyInfo(s.escId) == nullptr) {
+		s.escGone++;  // batch17c
+		s.escPlan = 0;  // objective gone: plan again
+		return false;
+	}
+	CCircuitUnit* wl = wave->GetLeader();
+	if (wl == nullptr) {  // batch17c
+		s.escNoWave++;
+		return false;
+	}
+	const float dWl = std::sqrt(wl->GetPos(frame).SqDistance2D(s.escPos));
+	if ((s.escMinD < 0.f) || (dWl < s.escMinD)) {
+		s.escMinD = dWl;
+	}
+	s.escD = dWl;  // batch17d
+	if (dWl >= BarbEscEnv("BARB_ESCORT_R", 1600.f)) {
+		s.escFar++;
+		return false;
+	}
+	return true;
+}
+
+CEnemyInfo* BarbObjectiveTarget(CCircuitAI* c, const void* task, CCircuitUnit* leader, const std::set<CCircuitUnit*>& units, float maxPower)  // BombTask.cpp
+{
+	if (!c->GetEnemyManager()->IsAirEndgame()) {
+		return nullptr;
+	}
+	const int mode = BarbStrikeMode(c, task);  // batch16q: 0 BARb's choice, 1 objective at 1.0x AA limit, 2 at 1.5x
+	if (mode == 0) {
+		return nullptr;
+	}
+	if (mode == 3) {  // batch17b [ESCORT] the objective our wave is heading for
+		const SBarbStrike& s = barbStrike[std::make_pair(c->GetSkirmishAIId(), task)];
+		CEnemyInfo* e = (s.escId >= 0) ? c->GetEnemyInfo(s.escId) : nullptr;
+		if ((e != nullptr) && !e->IsHidden()) {
+			return e;
+		}
+	}
+	return BarbObjEval(c, leader, units, maxPower, nullptr, true, (mode == 2) ? 1.5f : 1.f);  // batch17b: modes 1/3/4 at 1.0x
+}
+
+void BarbStrikeEngage(CCircuitAI* c, const void* task, CEnemyInfo* t, const std::set<CCircuitUnit*>& units)  // BombTask.cpp
+{
+	if ((t == nullptr) || !c->GetEnemyManager()->IsAirEndgame()) {
+		return;
+	}
+	BarbStrikeMode(c, task);
+	SBarbStrike& s = barbStrike[std::make_pair(c->GetSkirmishAIId(), task)];
+	if (s.open >= 0) {
+		return;  // one sortie at a time per group
+	}
+	static const char* cn[] = {"other", "converter", "fusion", "energy", "nano", "mex", "factory", "commander"};
+	CCircuitDef* d = t->GetCircuitDef();
+	int cls;
+	BarbObjClass(c, d, &cls);
+	s.open = c->GetLastFrame();
+	s.pos = t->GetPos();
+	s.tgt = (d != nullptr) ? std::string(d->GetDef()->GetName()) : std::string("unknown");
+	s.cls = cn[(d != nullptr) ? cls : 0];
+	s.hp = (t->GetHealth() > 0.f) ? t->GetHealth() : ((d != nullptr) ? d->GetHealth() : 0.f);
+	s.eco = s.ecoN = s.all = 0.f;
+	s.size = (int)units.size();
+	s.ids.clear();
+	for (CCircuitUnit* u : units) {
+		s.ids.push_back(std::make_pair((int)u->GetId(), u->GetCircuitDef()->GetCostM()));
+	}
+	s.bombM = 0.f;  // batch17e [STRIKE AA] what the package flies into
+	for (auto& iv : s.ids) {
+		s.bombM += iv.second;
+	}
+	s.aaN = s.aaF = 0;
+	s.aaM = s.aaT = s.fM = 0.f;
+	const float aaR = BarbEscEnv("BARB_AA_R", 1000.f), fR = BarbEscEnv("BARB_AA_FR", 2500.f);
+	for (auto& kv : c->GetEnemyInfos()) {
+		CEnemyInfo* e = kv.second;
+		CCircuitDef* ed = e->GetCircuitDef();
+		if (ed == nullptr) {
+			continue;
+		}
+		const float d2 = e->GetPos().SqDistance2D(s.pos);
+		if (ed->IsAbleToFly()) {
+			if (ed->IsRoleAA() && (d2 < SQUARE(fR))) {
+				s.aaF++;
+				s.fM += ed->GetCostM();
+			}
+		} else if (ed->HasSurfToAir() && (d2 < SQUARE(aaR))) {
+			s.aaN++;
+			s.aaM += ed->GetCostM();
+			s.aaT += ed->GetAirThreat();
+		}
+	}
+}
+
+#include <deque>  // batch17g
+static std::map<int, std::deque<std::pair<float, float>>> barbAirRet;  // batch17g [AIR THROTTLE] (eco, bomber metal lost) per closed sortie
+static std::map<int, std::deque<int>> barbAirRetF;  // batch17h: closing frame per sortie
+struct SBarbTot { float eco = 0.f, lost = 0.f; int n = 0; };
+static std::map<int, SBarbTot> barbTot;  // batch17h [GAME END] whole-game bomber totals
+float BarbAirReturn(CCircuitAI* c, int* n)  // batch17g: eco destroyed per 100 bomber metal lost over the window (FactoryManager.cpp)
+{
+	std::deque<std::pair<float, float>>& q = barbAirRet[c->GetSkirmishAIId()];
+	std::deque<int>& qf = barbAirRetF[c->GetSkirmishAIId()];  // batch17h: drop sorties older than BARB_THROTTLE_AGE s
+	const int ageF = FRAMES_PER_SEC * (int)BarbEscEnv("BARB_THROTTLE_AGE", 300.f);
+	while (!qf.empty() && !q.empty() && (c->GetLastFrame() - qf.front() > ageF)) {
+		q.pop_front();
+		qf.pop_front();
+	}
+	float eco = 0.f, lost = 0.f;
+	for (const auto& pr : q) {
+		eco += pr.first;
+		lost += pr.second;
+	}
+	*n = (int)q.size();
+	return 100.f * eco / std::max(lost, 1.f);
+}
+
+static void BarbStrikeClose(CCircuitAI* c, int frame)
+{
+	const int ai = c->GetSkirmishAIId();
+	for (auto& kv : barbStrike) {
+		SBarbStrike& s = kv.second;
+		if ((kv.first.first != ai) || (s.open < 0) || (frame - s.open <= FRAMES_PER_SEC * 30)) {
+			continue;
+		}
+		int lost = 0;
+		float lostV = 0.f;
+		for (auto& iv : s.ids) {
+			if (c->GetTeamUnit(iv.first) == nullptr) {
+				++lost;
+				lostV += iv.second;
+			}
+		}
+		c->LOG("[STRIKE RESULT] ai=%d t=%d:%02d mode=%d size=%d target=%s class=%s hp=%.0f eco=%.0f ecoN=%.0f all=%.0f lost=%d lostMetal=%.0f",
+				ai, s.open / 1800, s.open % 1800 / 30, s.mode, s.size, s.tgt.c_str(), s.cls.c_str(), s.hp, s.eco, s.ecoN, s.all, lost, lostV);
+		c->LOG("[STRIKE AA] ai=%d t=%d:%02d mode=%d size=%d bombM=%.0f aaN=%d aaM=%.0f aaT=%.0f fN=%d fM=%.0f lost=%d lostMetal=%.0f eco=%.0f all=%.0f",  // batch17e
+				ai, s.open / 1800, s.open % 1800 / 30, s.mode, s.size, s.bombM, s.aaN, s.aaM, s.aaT, s.aaF, s.fM, lost, lostV, s.eco, s.all);
+		{  // batch17g [AIR THROTTLE] rolling window
+			std::deque<std::pair<float, float>>& q = barbAirRet[ai];
+			q.push_back(std::make_pair(s.eco, lostV));
+			std::deque<int>& qf = barbAirRetF[ai];  // batch17h
+			qf.push_back(frame);
+			SBarbTot& bt = barbTot[ai];
+			bt.eco += s.eco;
+			bt.lost += lostV;
+			bt.n++;
+			const size_t win = (size_t)std::max(3, (int)BarbEscEnv("BARB_THROTTLE_N", 10.f));
+			while (q.size() > win) {
+				q.pop_front();
+				if (!qf.empty()) {
+					qf.pop_front();
+				}
+			}
+		}
+		s.open = -1;
+	}
+}
+
+void BarbStrikePoint(CCircuitAI* c, const AIFloat3& pos)  // BombTask.cpp: a bomber group engages here
+{
+	SBarbObj& o = barbObj[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	while (!o.strikes.empty() && (frame - o.strikes.front().first > FRAMES_PER_SEC * 20)) {
+		o.strikes.pop_front();
+	}
+	for (auto& s : o.strikes) {
+		if (s.second.SqDistance2D(pos) < SQUARE(300.f)) {
+			s.first = frame;  // same spot, refresh
+			return;
+		}
+	}
+	o.strikes.push_back(std::make_pair(frame, pos));
+}
+
+static void BarbStrikeDisrupt(CCircuitAI* c, CEnemyInfo* e)  // EnemyDestroyed, any attacker (chain explosions too)
+{
+	if (!c->GetEnemyManager()->IsAirEndgame()) {
+		return;
+	}
+	int cls;
+	const float w = BarbObjClass(c, e->GetCircuitDef(), &cls);
+	SBarbObj& o = barbObj[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	const AIFloat3 p = e->GetPos();
+	for (auto& kv : barbStrike) {  // batch16q [STRIKE RESULT] credit the open sortie whose target is near
+		SBarbStrike& st = kv.second;
+		if ((kv.first.first == c->GetSkirmishAIId()) && (st.open >= 0) && (frame - st.open <= FRAMES_PER_SEC * 30)
+			&& (st.pos.SqDistance2D(p) < SQUARE(700.f)))
+		{
+			const float cost = (e->GetCircuitDef() != nullptr) ? e->GetCircuitDef()->GetCostM() : 0.f;
+			st.all += cost;
+			if (w > 0.f) {
+				st.eco += cost;
+				st.ecoN += 1.f;
+			}
+			break;
+		}
+	}
+	for (auto& s : o.strikes) {
+		if ((frame - s.first <= FRAMES_PER_SEC * 20) && (s.second.SqDistance2D(p) < SQUARE(700.f))) {
+			const int k = (w > 0.f) ? cls : 0;
+			o.n[k] += 1.f;
+			o.v[k] += (e->GetCircuitDef() != nullptr) ? e->GetCircuitDef()->GetCostM() : 0.f;
+			return;
+		}
+	}
+}
+
+static void BarbDisruptLog(CCircuitAI* c, int frame)
+{
+	SBarbObj& o = barbObj[c->GetSkirmishAIId()];
+	if (frame < o.nextDisruptLog) {
+		return;
+	}
+	o.nextDisruptLog = frame + FRAMES_PER_SEC * 120;
+	std::string bd;  // batch16p [BOMB DMG] learned damage per pass
+	char buf[128];
+	for (const auto& kv : o.dmg) {
+		const std::string dn(kv.first->GetDef()->GetName());
+		snprintf(buf, sizeof(buf), " %s=%.0f/%.0f", dn.c_str(), kv.second[0], BarbBombEst(o, kv.first));
+		bd += buf;
+	}
+	c->LOG("[BOMB DMG] ai=%d t=%d:%02d (type=passes/damage per pass)%s", c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, bd.c_str());
+	c->LOG("[DISRUPT] ai=%d t=%d:%02d (n/metal) converter=%.0f/%.0f fusion=%.0f/%.0f energy=%.0f/%.0f nano=%.0f/%.0f mex=%.0f/%.0f"
+			" factory=%.0f/%.0f commander=%.0f/%.0f other=%.0f/%.0f", c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30,
+			o.n[1], o.v[1], o.n[2], o.v[2], o.n[3], o.v[3], o.n[4], o.v[4], o.n[5], o.v[5], o.n[6], o.v[6], o.n[7], o.v[7], o.n[0], o.v[0]);
+}
+
+// ---- batch16n [PACKAGE] bombers launch together, not one by one
+struct SBarbPkg {
+	int start = -1, lastOrder = -FRAMES_PER_SEC * 60;
+	bool launched = false;
+};
+static std::map<std::pair<int, const void*>, SBarbPkg> barbPkg;  // (ai, bomber task) batch16o
+static std::map<int, bool> barbPkgCfg;
+bool BarbPackageHold(CCircuitAI* c, const void* task, CCircuitUnit* leader, const std::set<CCircuitUnit*>& units, float maxPower)  // BombTask.cpp
+{
+	const int ai = c->GetSkirmishAIId();
+	const bool off = BarbOffAI(c, "BARB_NO_PACKAGE");
+	if (barbPkgCfg.find(ai) == barbPkgCfg.end()) {
+		barbPkgCfg[ai] = true;
+		c->LOG("[PACKAGE CFG] ai=%d on=%d", ai, off ? 0 : 1);
+	}
+	if ((leader == nullptr) || off || !c->GetEnemyManager()->IsAirEndgame()) {
+		return false;
+	}
+	const int frame = c->GetLastFrame();
+	SBarbPkg& p = barbPkg[std::make_pair(ai, task)];  // batch16o: per group
+	if (p.launched) {
+		return false;
+	}
+	if (p.start < 0) {
+		p.start = frame;
+	}
+	const int base = (getenv("BARB_PACKAGE_MIN") != nullptr) ? std::max(1, atoi(getenv("BARB_PACKAGE_MIN"))) : 4;
+	int objNeed = 0;  // batch16p: grow the package to what the best objective in reach needs
+	(void)maxPower;  // batch16q: no waiting for a big objective (16p cost sorties)
+	const int need = std::max(base, std::min(12, objNeed));
+	const int holdSec = (need > base) ? 120 : 60;
+	const int size = (int)units.size();
+	const int pkgMin = std::max(1, std::min((int)BarbEscEnv("BARB_STRIKE_MIN", 1.f), need));  // batch17f: minimum package
+	const bool pkgCap = (frame - p.start > FRAMES_PER_SEC * (int)BarbEscEnv("BARB_STRIKE_MINWAIT", 120.f));
+	const bool full = (size >= need), late = (frame - p.start > FRAMES_PER_SEC * holdSec) && ((size >= pkgMin) || pkgCap);  // batch16p/17f
+	bool escortWait = false;  // batch17b [ESCORT] a ready escorted package also waits for its wave
+	if ((full || late) && (BarbStrikeMode(c, task) == 3)) {
+		const bool ready = BarbEscortReady(c, task, leader, units);
+		SBarbStrike& es = barbStrike[std::make_pair(ai, task)];
+		if (es.escT0 < 0) {  // batch17d: the wait counts from when the package is ready
+			es.escT0 = frame;
+		}
+		const int escWaited = frame - es.escT0;
+		const bool escHave = (es.escTask != nullptr) && (es.escId >= 0);
+		const char* escWhy = ready ? "ready"
+				: (escWaited > FRAMES_PER_SEC * (int)BarbEscEnv("BARB_ESCORT_WAIT", 90.f)) ? "cap"
+				: (!escHave && (escWaited > FRAMES_PER_SEC * (int)BarbEscEnv("BARB_ESCORT_GRACE", 20.f))) ? "noplan"
+				: ((es.escD >= 0.f) && (escWaited > FRAMES_PER_SEC * 45) && (es.escD > BarbEscEnv("BARB_ESCORT_FAR", 3500.f))) ? "far"
+				: nullptr;
+		if (escWhy == nullptr) {
+			escortWait = true;
+		} else {
+			if (!ready) {
+				es.mode = 4;  // the wave never got there: flies plain
+			}
+			CEnemyInfo* eo = (es.escId >= 0) ? c->GetEnemyInfo(es.escId) : nullptr;
+			const std::string on = ((eo != nullptr) && (eo->GetCircuitDef() != nullptr)) ? std::string(eo->GetCircuitDef()->GetDef()->GetName()) : std::string("none");
+			c->LOG("[ESCORT] ai=%d t=%d:%02d %s waited=%ds size=%d wave=%d obj=%s", ai, frame / 1800, frame % 1800 / 30,
+					ready ? "LAUNCH" : "TIMEOUT", (frame - p.start) / FRAMES_PER_SEC, size, es.escN, on.c_str());
+			c->LOG("[ESCORT DIAG] ai=%d t=%d:%02d %s noWave=%d noObj=%d gone=%d far=%d minD=%.0f objR=%.0f readyR=%.0f", ai, frame / 1800, frame % 1800 / 30,
+					ready ? "LAUNCH" : "TIMEOUT", es.escNoWave, es.escNoObj, es.escGone, es.escFar, es.escMinD,
+					BarbEscEnv("BARB_ESCORT_OBJR", 3000.f), BarbEscEnv("BARB_ESCORT_R", 1600.f));  // batch17c/d
+			c->LOG("[ESCORT END] ai=%d why=%s waited=%ds", ai, escWhy, escWaited / FRAMES_PER_SEC);  // batch17d
+			es.escT0 = -1;
+			es.escNoWave = es.escNoObj = es.escGone = es.escFar = 0;
+			es.escMinD = -1.f;
+		}
+	}
+	if ((full || late) && !escortWait) {
+		c->LOG("[PKG] ai=%d t=%d:%02d size=%d need=%d min=%d waited=%ds why=%s", ai, frame / 1800, frame % 1800 / 30,  // batch17f
+				size, need, pkgMin, (frame - p.start) / FRAMES_PER_SEC, full ? "full" : ((size >= pkgMin) ? "late" : "cap"));
+		p.launched = true;
+		c->LOG("[PACKAGE] ai=%d t=%d:%02d LAUNCH size=%d need=%d waited=%ds reason=%s objNeed=%d", ai, frame / 1800, frame % 1800 / 30,
+				size, need, (frame - p.start) / FRAMES_PER_SEC, full ? "full" : "timeout", objNeed);  // batch16p
+		c->LOG("[PACKAGE] ai=%d mode=%d", ai, BarbStrikeMode(c, task));  // batch16q
+		return false;
+	}
+	if (frame - p.lastOrder >= FRAMES_PER_SEC * 5) {  // wait over our base
+		p.lastOrder = frame;
+		const AIFloat3& home = c->GetSetupManager()->GetBasePos();
+		for (CCircuitUnit* u : units) {
+			u->GetTravelAct()->StateWait();
+			TRY_UNIT(c, u,
+				u->CmdMoveTo(home, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, frame + FRAMES_PER_SEC * 60);
+			)
+		}
+	}
+	return true;
+}
+
+static void BarbScreenTick(CCircuitAI* c, int frame)
+{
+	const int ai = c->GetSkirmishAIId();
+	SBarbScreen& s = barbScreen[ai];
+	if (!s.cfgLogged) {
+		s.cfgLogged = true;
+		c->LOG("[SCREEN CFG] ai=%d on=%d", ai, BarbOffAI(c, "BARB_NO_SCREEN") ? 0 : 1);
+		c->LOG("[OBJECTIVE CFG] ai=%d on=%d", ai, BarbOffAI(c, "BARB_NO_OBJECTIVE") ? 0 : 1);  // batch16o
+	}
+	if (s.ids.empty()) {
+		return;
+	}
+	if (frame > s.until) {
+		int alive = 0;
+		for (int id : s.ids) {
+			CCircuitUnit* u = c->GetTeamUnit(id);
+			if ((u != nullptr) && (u->GetTask()->GetType() == IUnitTask::Type::PLAYER)) {
+				ITaskModule* mgr = u->GetTask()->GetManager();
+				mgr->AssignTask(u, mgr->GetIdleTask());
+			}
+			alive += (u != nullptr) ? 1 : 0;
+		}
+		c->LOG("[SCREEN] ai=%d t=%d:%02d END bombers=%d screen=%d lost=%d (%.0f metal) alive=%d", ai, frame / 1800, frame % 1800 / 30,
+				s.bombers, s.sentNow, s.lostN, s.lostV, alive);
+		s.ids.clear();
+		return;
+	}
+	if (frame - s.lastOrder >= FRAMES_PER_SEC * 5) {  // keep them on the target
+		s.lastOrder = frame;
+		for (int id : s.ids) {
+			CCircuitUnit* u = c->GetTeamUnit(id);
+			if ((u != nullptr) && (u->GetTask()->GetType() == IUnitTask::Type::PLAYER)) {
+				TRY_UNIT(c, u,
+					u->CmdFightTo(s.to, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, frame + FRAMES_PER_SEC * 60);
+				)
+			}
+		}
+	}
+}
+
+// ---- batch17a [OP CHECK] log only: would a ground+air operation fire on this wave, and what AA is there
+static float BarbSegDist(const AIFloat3& p, const AIFloat3& a, const AIFloat3& b)
+{
+	const float dx = b.x - a.x, dz = b.z - a.z;
+	const float l2 = dx * dx + dz * dz;
+	float t = (l2 > 1.f) ? (((p.x - a.x) * dx + (p.z - a.z) * dz) / l2) : 0.f;
+	t = std::max(0.f, std::min(1.f, t));
+	const float qx = a.x + t * dx - p.x, qz = a.z + t * dz - p.z;
+	return sqrtf(qx * qx + qz * qz);
+}
+static std::map<std::pair<int, const void*>, AIFloat3> barbOpWave;
+static std::map<int, int> barbOpNext;
+static void BarbOpCheck(CCircuitAI* c, int frame)
+{
+	const int ai = c->GetSkirmishAIId();
+	int& next = barbOpNext[ai];
+	if ((frame < next) || !BarbOffAI(c, "BARB_OP_CHECK")) {  // opcheck: opt-in, too chatty to leave on
+		return;
+	}
+	next = frame + FRAMES_PER_SEC * 10;
+	const std::set<IFighterTask*>& tasks = c->GetMilitaryManager()->GetTasks(IFighterTask::FightType::ATTACK);
+	if (tasks.empty()) {
+		return;
+	}
+	const AIFloat3& home = c->GetSetupManager()->GetBasePos();
+	int airPlants = 0, t2Air = 0;
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if (d->IsMobile() || (d->GetMobileId() >= 0) || (c->GetFactoryManager()->GetFactoryDef(d) == nullptr)
+			|| kv.second->GetUnit()->IsBeingBuilt())
+		{
+			continue;
+		}
+		++airPlants;
+		const std::map<std::string, std::string> cp = d->GetDef()->GetCustomParams();
+		auto it = cp.find("techlevel");
+		t2Air += ((it != cp.end()) && (atoi(it->second.c_str()) >= 2)) ? 1 : 0;
+	}
+	CEconomyManager* em = c->GetEconomyManager();
+	const float bank = em->GetMetalCur(), store = std::max(em->GetMetalStore(), 1.f);
+	struct SE { AIFloat3 p; float cost; int age; std::string n; };
+	std::vector<SE> eco, aa, blips;
+	for (auto& kv : c->GetEnemyInfos()) {
+		CEnemyInfo* e = kv.second;
+		CCircuitDef* d = e->GetCircuitDef();
+		if (e->IsHidden()) {
+			continue;
+		}
+		if (d == nullptr) {
+			blips.push_back({e->GetPos(), 0.f, 0, ""});
+			continue;
+		}
+		if (d->IsAbleToFly()) {
+			continue;
+		}
+		int cls;
+		BarbObjClass(c, d, &cls);
+		if ((cls == 1) || (cls == 3)) {
+			eco.push_back({e->GetPos(), d->GetCostM(), 0, d->GetDef()->GetName()});
+		}
+		if (d->HasSurfToAir() && (cls != 7)) {
+			aa.push_back({e->GetPos(), d->GetCostM(), (frame - e->GetData()->GetLastSeen()) / FRAMES_PER_SEC, ""});
+		}
+	}
+	for (IFighterTask* t : tasks) {
+		ISquadTask* sq = static_cast<ISquadTask*>(t);
+		CCircuitUnit* leader = sq->GetLeader();
+		if (leader == nullptr) {
+			continue;
+		}
+		const AIFloat3 tgt = (sq->GetTarget() != nullptr) ? sq->GetTarget()->GetPos() : sq->GetPosition();
+		if ((tgt.x < 0.f) || (tgt.SqDistance2D(home) < SQUARE(3000.f))) {
+			continue;  // not heading out
+		}
+		auto wit = barbOpWave.find(std::make_pair(ai, (const void*)t));
+		if ((wit != barbOpWave.end()) && (wit->second.SqDistance2D(tgt) < SQUARE(1500.f))) {
+			continue;  // this push is logged already
+		}
+		barbOpWave[std::make_pair(ai, (const void*)t)] = tgt;
+		const AIFloat3 lPos = leader->GetPos(frame);
+		float minSpeed = 1e9f;
+		int radar = 0;
+		for (CCircuitUnit* u : sq->GetAssignees()) {
+			minSpeed = std::min(minSpeed, u->GetCircuitDef()->GetSpeed());
+			radar += u->GetCircuitDef()->IsRadar() ? 1 : 0;
+		}
+		// best energy/converter cluster near the wave's target
+		const SE* top = nullptr;
+		for (const SE& x : eco) {
+			if ((x.p.SqDistance2D(tgt) < SQUARE(2000.f)) && ((top == nullptr) || (x.cost > top->cost))) {
+				top = &x;
+			}
+		}
+		const AIFloat3 obj = (top != nullptr) ? top->p : tgt;
+		float objV = 0.f;
+		for (const SE& x : eco) {
+			objV += (x.p.SqDistance2D(obj) < SQUARE(600.f)) ? x.cost : 0.f;
+		}
+		int nAA = 0, onR = 0, offR = 0, appr = 0, nBl = 0;
+		std::vector<int> ages;
+		for (const SE& x : aa) {
+			if (x.p.SqDistance2D(obj) < SQUARE(1500.f)) {
+				++nAA;
+				ages.push_back(x.age);
+				(BarbSegDist(x.p, lPos, obj) < 450.f) ? ++onR : ++offR;
+			} else if (BarbSegDist(x.p, home, obj) < 800.f) {
+				++appr;
+			}
+		}
+		for (const SE& x : blips) {
+			nBl += (x.p.SqDistance2D(obj) < SQUARE(1500.f)) ? 1 : 0;
+		}
+		std::sort(ages.begin(), ages.end());
+		const std::string tn = (sq->GetTarget() != nullptr && sq->GetTarget()->GetCircuitDef() != nullptr)
+				? std::string(sq->GetTarget()->GetCircuitDef()->GetDef()->GetName()) : std::string("area");
+		const float dist = lPos.distance2D(tgt);
+		c->LOG("[OP CHECK] ai=%d t=%d:%02d wave=%d power=%.0f radar=%d dist=%.0f eta=%.0fs target=%s | airPlant=%d t2Air=%d bank=%.0f%% (%.0f)"
+				" | obj=%s value=%.0f | AA near=%d onRoute=%d offRoute=%d blips=%d age=%ds approachAA=%d",
+				ai, frame / 1800, frame % 1800 / 30, (int)sq->GetAssignees().size(), sq->GetAttackPower(), radar, dist,
+				dist / std::max(minSpeed, 1.f), tn.c_str(), airPlants, t2Air, 100.f * bank / store, bank,
+				(top != nullptr) ? top->n.c_str() : "none", objV, nAA, onR, offR, nBl, ages.empty() ? -1 : ages[ages.size() / 2], appr);
+	}
+}
+
 static void BarbMeasureTick(CCircuitAI* c, int frame)
 {
 	if ((frame <= 0) || ((frame + c->GetSkirmishAIId() * 7) % FRAMES_PER_SEC != 0)) {
@@ -403,6 +1788,10 @@ static void BarbMeasureTick(CCircuitAI* c, int frame)
 	}
 	const int ai = c->GetSkirmishAIId();
 	SBarbMeasure& m = barbMeasure[ai];
+	BarbScreenTick(c, frame);  // batch16k [SCREEN]
+	BarbDisruptLog(c, frame);  // batch16o [DISRUPT]
+	BarbStrikeClose(c, frame);  // batch16q [STRIKE RESULT]
+	BarbOpCheck(c, frame);  // batch17a [OP CHECK]
 	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
 	for (auto& kv : c->GetEnemyInfos()) {
 		CEnemyInfo* e = kv.second;
@@ -425,6 +1814,9 @@ static void BarbMeasureTick(CCircuitAI* c, int frame)
 	}
 	for (auto it = m.leaks.begin(); it != m.leaks.end();) {
 		SBarbLeak& l = *it;
+		if (l.ownNear <= 0.f) {  // batch16 last hit of a real leak
+			m.lastRealLeak = std::max(m.lastRealLeak, l.lastHit);
+		}
 		int n = 0;
 		float sp = 0.f;
 		const float raidNow = BarbRaidNear(c, l.lastPos, 700.f, &n, &sp);
@@ -495,6 +1887,8 @@ static void BarbMeasureTick(CCircuitAI* c, int frame)
 				ai, min, phase, conf, danger, hs.threat, hs.army, lostV, killV, win, calm, seenNear, seenAny, stale,
 				rivals, nearest, pressure, income, units, sw - m.lastSwitches);
 		m.lastSwitches = sw;
+		m.prevConf = m.lastConf;  // batch15 [PROJECT]
+		m.lastConf = conf;
 	}
 	if (frame >= m.nextOpp) {
 		m.nextOpp = frame + FRAMES_PER_SEC * 120;
@@ -542,6 +1936,68 @@ static void BarbMeasureTick(CCircuitAI* c, int frame)
 		float fdist = -1.f;
 		const int focus = (hm != nullptr) ? hm->GetFocusOpponent(base, &fdist) : -1;
 		c->LOG("[OPP LOG] ai=%d min=%d focus=%d focusDist=%.0f%s", ai, frame / (FRAMES_PER_SEC * 60), focus, fdist, line.c_str());
+	}
+	BarbProjectTick(c, m, frame);  // batch15 [PROJECT]
+	if (c->GetEnemyManager()->IsAirEndgame()) {  // batch16 [AIR END TALLY] aircraft built during the air endgame
+		const bool first = !m.airEndSeen;
+		m.airEndSeen = true;
+		for (auto& kv : c->GetTeamUnits()) {
+			CCircuitDef* d = kv.second->GetCircuitDef();
+			if (!d->IsAbleToFly() || !(d->IsAttacker() || d->IsRoleBomber()) || !kv.second->IsFinished()) {
+				continue;
+			}
+			if (first) {
+				m.airPre.insert(kv.first);
+			} else if ((m.airPre.count(kv.first) == 0) && m.airIds.insert(kv.first).second) {
+				const std::string n(d->GetDef()->GetName());  // batch16e [AIR END MIX]
+				m.airName[kv.first] = n;
+				m.airMix[n][0] += 1.f;
+			}
+		}
+	}
+	for (int id : m.airIds) {  // batch16j [BOMB LOG2] last target, start of retreat
+		CCircuitUnit* u = c->GetTeamUnit(id);
+		IUnitTask* t = (u != nullptr) ? u->GetTask() : nullptr;
+		if (t == nullptr) {
+			continue;
+		}
+		SBarbAirTrack& tr = m.airTrack[id];
+		if (t->GetType() == IUnitTask::Type::FIGHTER) {
+			tr.retreatFrame = -1;
+			CEnemyInfo* te = static_cast<IFighterTask*>(t)->GetTarget();
+			if (te != nullptr) {
+				tr.tgt = (te->GetCircuitDef() != nullptr) ? std::string(te->GetCircuitDef()->GetDef()->GetName()) : std::string("unknown");
+				tr.tgtPos = te->GetPos();
+				tr.tgtFrame = frame;
+			}
+		} else if ((t->GetType() == IUnitTask::Type::RETREAT) && (tr.retreatFrame < 0)) {
+			tr.retreatFrame = frame;
+			tr.retreatPos = u->GetPos(frame);
+			tr.retreatHp = u->GetHealthPercent();
+		}
+	}
+	if (!m.airIds.empty() && (frame >= m.nextAirTally)) {
+		m.nextAirTally = frame + FRAMES_PER_SEC * 120;
+		int alive = 0;
+		for (int id : m.airIds) {
+			alive += (c->GetTeamUnit(id) != nullptr) ? 1 : 0;
+		}
+		CEconomyManager* em = c->GetEconomyManager();
+		c->LOG("[AIR END TALLY] ai=%d t=%d:%02d built=%d alive=%d killed=%d/%.0f lost=%d/%.0f metal=%.0f/%.0f income=%.0f",
+				ai, frame / 1800, frame % 1800 / 30, (int)m.airIds.size(), alive, m.airKillN, m.airKillV, m.airLostN, m.airLostV,
+				em->GetMetalCur(), em->GetMetalStore(), em->GetAvgMetalIncome());
+		std::string mix, kil;  // batch16e
+		char buf[160];
+		for (const auto& e : m.airMix) {
+			snprintf(buf, sizeof(buf), " %s=%.0f/%.0f/%.0f/%.0f/%.0f", e.first.c_str(), e.second[0], e.second[1], e.second[2], e.second[3], e.second[4]);
+			mix += buf;
+		}
+		for (const auto& e : m.airKillers) {
+			snprintf(buf, sizeof(buf), " %s=%.0f/%.0f", e.first.c_str(), e.second[0], e.second[1]);
+			kil += buf;
+		}
+		c->LOG("[AIR END MIX] ai=%d t=%d:%02d (type=built/lost/lostMetal/kills/killMetal)%s", ai, frame / 1800, frame % 1800 / 30, mix.c_str());
+		c->LOG("[AIR END KILLERS] ai=%d t=%d:%02d (enemy=kills/metal)%s", ai, frame / 1800, frame % 1800 / 30, kil.c_str());
 	}
 }
 // ---- end batch12 helpers
@@ -858,6 +2314,9 @@ int CCircuitAI::HandleGameEvent(int topic, const void* data)
 
 			struct SEnemyDamagedEvent* evt = (struct SEnemyDamagedEvent*)data;
 			CEnemyInfo* enemy = GetEnemyInfo(evt->enemy);
+			if ((enemy != nullptr) && !evt->paralyzer) {
+				BarbBombDamage(this, evt->attacker, evt->damage);  // batch16p [BOMB DMG]
+			}
 			ret = (enemy != nullptr) ? this->EnemyDamaged(enemy) : ERROR_ENEMY_DAMAGED;
 		} break;
 		case EVENT_ENEMY_DESTROYED: {
@@ -869,6 +2328,9 @@ int CCircuitAI::HandleGameEvent(int topic, const void* data)
 				if (GetTeamUnit(evt->attacker) != nullptr) {  // batch12 [OPP LOG] we killed it
 					BarbMeasureKill(this, enemy);
 				}
+				BarbProjectKill(this, evt->attacker, enemy);  // batch15 [PROJECT]
+				BarbAirEndKill(this, evt->attacker, enemy);  // batch16
+				BarbStrikeDisrupt(this, enemy);  // batch16o [DISRUPT]
 				allyTeam->DyingEnemy(enemy->GetData(), lastFrame);
 				ret = 0;
 			} else {
@@ -1223,6 +2685,26 @@ int CCircuitAI::Init(int skirmishAIId, const struct SSkirmishAICallback* sAICall
 
 int CCircuitAI::Release(int reason)
 {
+	{  // batch17h [GAME END] one line per AI: result and whole-game bomber totals
+		static std::set<int> logged;
+		if (logged.insert(GetSkirmishAIId()).second) {
+			const SBarbTot& bt = barbTot[GetSkirmishAIId()];
+			const char* ta = getenv("BARB_THROTTLE_AI");
+			const int thr = ((ta != nullptr) && (atoi(ta) == GetSkirmishAIId())) ? 1 : 0;
+			float val = 0.f, valS = 0.f;  // batch17i: metal value left (all / buildings)
+			for (const auto& kv : GetTeamUnits()) {
+				const float m = kv.second->GetCircuitDef()->GetCostM();
+				val += m;
+				if (!kv.second->GetCircuitDef()->IsMobile()) {
+					valS += m;
+				}
+			}
+			const char* wa = getenv("BARB_AIRWALL_AI");  // batch17k
+			const int wl = ((wa != nullptr) && (atoi(wa) == GetSkirmishAIId())) ? 1 : 0;
+			LOG("[GAME END] ai=%d t=%d:%02d reason=%d units=%d throttled=%d sorties=%d eco=%.0f lost=%.0f value=%.0f static=%.0f wall=%d", GetSkirmishAIId(), GetLastFrame() / 1800, GetLastFrame() % 1800 / 30,
+					reason, (int)GetTeamUnits().size(), thr, bt.n, bt.eco, bt.lost, val, valS, wl);
+		}
+	}
 	delete economy, delete metalRes, delete energyRes;
 	economy = nullptr;
 	metalRes = energyRes = nullptr;
@@ -1737,6 +3219,9 @@ int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int we
 	}
 	if (IsValidWeaponDefId(weaponId) && (GetFriendlyUnit(attackerId) == nullptr)) {  // batch12 [LEAK LOG]
 		BarbMeasureHit(this, unit, attacker, weaponDefs[weaponId].GetRange());
+	}
+	if (IsValidWeaponDefId(weaponId) && unit->GetCircuitDef()->IsAbleToFly()) {  // batch16f
+		BarbAirHit(this, unit, &weaponDefs[weaponId]);
 	}
 
 	return 0;  // signaling: OK

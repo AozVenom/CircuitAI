@@ -21,6 +21,8 @@
 #include "module/EconomyManager.h"  // [AIR ENDGAME]
 #include "module/FactoryManager.h"
 #include "task/builder/CombatTask.h"
+#include "module/BuilderManager.h"  // batch16
+#include <set>  // batch16
 #include "Log.h"
 #include <algorithm>
 #include <cmath>
@@ -643,7 +645,19 @@ static bool BarbOffEM(const CCircuitAI* c, const char* name)
 	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
 }
 
-struct SBarbAirEnd { int frame = -100000; bool on = false; bool pause = false; int sinceFrame = 0; int logMin = -1; };
+struct SBarbAirEnd { int frame = -100000; bool on = false; bool pause = false; int sinceFrame = 0; int logMin = -1;
+	bool hold = false; int nextPlant = 0; };  // batch16
+void BarbAirEndStats(CCircuitAI* c, float* kill3, float* lost3, float* leakAgo);  // CircuitAI.cpp batch16
+static bool BarbIsT1(CCircuitAI* c, CFactoryManager* fm, const CCircuitDef* d)  // batch16b: T1 = our commander can build it
+{
+	const std::map<std::string, std::string>& cp = d->GetDef()->GetCustomParams();  // batch16c: unit's own tech level first
+	auto it = cp.find("techlevel");
+	if (it != cp.end()) {
+		return utils::string_to_int(it->second) <= 1;
+	}
+	const CCircuitDef* comm = c->GetSetupManager()->GetCommChoice();
+	return (comm != nullptr) ? comm->CanBuild(d) : fm->IsT1Factory(d);
+}
 static std::map<int, SBarbAirEnd> barbAirEnd;
 
 // [AIR ENDGAME] Rich AI, T2, safe home, nearest known enemy far away: the game is in its final phase -> air.
@@ -655,24 +669,30 @@ bool CEnemyManager::IsAirEndgame() const
 		return s.on;
 	}
 	s.frame = frame;
-	if ((frame < FRAMES_PER_SEC * 60 * 30) || BarbOffEM(circuit, "BARB_NO_AIR_ENDGAME")) {
+	const bool v2 = !BarbOffEM(circuit, "BARB_NO_AIREND_V2");  // batch16 [AIR END v2]
+	const bool barbForce = v2 && BarbOffEM(circuit, "BARB_FORCE_AIREND");  // batch16m test bench: forced on
+	const int barbMin = barbForce ? ((getenv("BARB_AIREND_MIN") != nullptr) ? atoi(getenv("BARB_AIREND_MIN")) : 15) : (v2 ? 25 : 30);
+	if ((frame < FRAMES_PER_SEC * 60 * barbMin) || BarbOffEM(circuit, "BARB_NO_AIR_ENDGAME")
+		|| (!barbForce && !BarbOffEM(circuit, "BARB_AIR_ENDGAME")))  // batch16s: off unless BARB_AIR_ENDGAME is set
+	{
 		s.on = s.pause = false;
 		return false;
 	}
 	CFactoryManager* facMgr = circuit->GetFactoryManager();
 	const float income = circuit->GetEconomyManager()->GetAvgMetalIncome();
 	bool hasT2 = false;
-	int airFacs = 0;
+	int airFacs = 0, t2Air = 0;  // batch16
 	for (const auto& kv : circuit->GetTeamUnits()) {
 		CCircuitDef* cd = kv.second->GetCircuitDef();
 		if (cd->IsMobile() || (facMgr->GetFactoryDef(cd) == nullptr) || kv.second->GetUnit()->IsBeingBuilt()) {
 			continue;
 		}
-		if (!facMgr->IsT1Factory(cd)) {
+		if (!BarbIsT1(circuit, facMgr, cd)) {  // batch16b
 			hasT2 = true;
 		}
 		if (cd->GetMobileId() < 0) {
 			++airFacs;
+			t2Air += BarbIsT1(circuit, facMgr, cd) ? 0 : 1;  // batch16b
 		}
 	}
 	const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(circuit);
@@ -691,22 +711,142 @@ bool CEnemyManager::IsAirEndgame() const
 	const float diag = std::sqrt(w * w + h * h);
 	const bool safe = !hs.rebuild && ((hs.threat < 150.f) || (hs.threat < 0.5f * hs.army));
 	const bool was = s.on;
-	if (!s.on) {
+	const bool wasHold = s.hold;
+	float kill3 = 0.f, lost3 = 0.f, leakAgo = 1e9f;
+	if (v2) {  // batch16 [AIR END v2]: rich, calm, winning - no distance rule
+		BarbAirEndStats(circuit, &kill3, &lost3, &leakAgo);
+		const bool threat = hs.rebuild || ((hs.threat > 150.f) && (hs.army < hs.threat));
+		if (!s.on) {
+			s.on = hasT2 && (income >= 120.f) && !threat && (leakAgo > 180.f) && (kill3 >= lost3);
+		} else {
+			s.on = hs.rebuild ? false : ((frame - s.sinceFrame < FRAMES_PER_SEC * 180)  // batch16c: at least 3 min once on
+				|| (hasT2 && (income >= 80.f) && !((lost3 > 2.f * kill3) && (lost3 > 300.f))));
+		}
+		s.on = s.on || barbForce;  // batch16m
+		s.hold = s.on && (threat || (leakAgo < 20.f));
+		CEconomyManager* barbEm = circuit->GetEconomyManager();  // batch16b: rich bank -> more T2 air plants (up to 3)
+		const bool barbRich = (t2Air < 3) && (barbEm->GetMetalCur() > 0.6f * barbEm->GetMetalStore());
+		if (s.on && ((t2Air == 0) || barbRich) && (frame >= s.nextPlant)) {  // make sure there is a T2 air plant
+			s.nextPlant = frame + FRAMES_PER_SEC * 120;
+			std::set<CCircuitDef*> builders;
+			for (const auto& kv : circuit->GetTeamUnits()) {
+				CCircuitDef* cd = kv.second->GetCircuitDef();
+				if (cd->IsMobile() && cd->IsBuilder()) {
+					builders.insert(cd);
+				}
+			}
+			CCircuitDef* best = nullptr;
+			for (CCircuitDef& d : circuit->GetCircuitDefs()) {
+				if (d.IsMobile() || (d.GetMobileId() >= 0) || !d.IsAvailable(frame) || (facMgr->GetFactoryDef(&d) == nullptr)
+					|| (d.GetDef()->GetMinWaterDepth() > 0.f)  // batch16c: no seaplane platforms
+					|| BarbIsT1(circuit, facMgr, &d) || ((best != nullptr) && (d.GetCostM() >= best->GetCostM())))
+				{
+					continue;
+				}
+				for (CCircuitDef* b : builders) {
+					if (b->CanBuild(&d)) {
+						best = &d;
+						break;
+					}
+				}
+			}
+			if (best != nullptr) {
+				CCircuitDef* repr = facMgr->GetRepresenter(best);
+				circuit->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::NOW, best, base,
+						(repr != nullptr) ? repr : best));
+				const std::string bn(best->GetDef()->GetName());
+				circuit->LOG("[AIR END] ai=%d t=%d:%02d PLANT %s ordered (techlevel=%s t2Air=%d %s)", circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, bn.c_str(), (best->GetDef()->GetCustomParams().count("techlevel") ? best->GetDef()->GetCustomParams().at("techlevel").c_str() : "?"), t2Air, (t2Air == 0) ? "none yet" : "bank over 60%");
+			} else {  // batch16d: nobody can build a T2 air plant -> get the constructor that can (T1 air con)
+				auto conFrom = [&](CCircuitDef* fac) -> CCircuitDef* {  // cheapest builder fac makes that can build a T2 air plant
+					CCircuitDef* con = nullptr;
+					for (CCircuitDef& o : circuit->GetCircuitDefs()) {
+						if (!o.IsMobile() || !o.IsBuilder() || !fac->CanBuild(&o) || !o.IsAvailable(frame)
+							|| ((con != nullptr) && (o.GetCostM() >= con->GetCostM())))
+						{
+							continue;
+						}
+						for (CCircuitDef& p : circuit->GetCircuitDefs()) {
+							if (!p.IsMobile() && (p.GetMobileId() < 0) && o.CanBuild(&p) && (facMgr->GetFactoryDef(&p) != nullptr)
+								&& (p.GetDef()->GetMinWaterDepth() <= 0.f) && !BarbIsT1(circuit, facMgr, &p))
+							{
+								con = &o;
+								break;
+							}
+						}
+					}
+					return con;
+				};
+				CCircuitUnit* fac = nullptr;
+				CCircuitDef* con = nullptr;
+				for (const auto& kv : circuit->GetTeamUnits()) {
+					CCircuitDef* cd = kv.second->GetCircuitDef();
+					if (cd->IsMobile() || (facMgr->GetFactoryDef(cd) == nullptr) || kv.second->GetUnit()->IsBeingBuilt()) {
+						continue;
+					}
+					CCircuitDef* c = conFrom(cd);
+					if ((c != nullptr) && ((con == nullptr) || (c->GetCostM() < con->GetCostM()))) {
+						con = c;
+						fac = kv.second;
+					}
+				}
+				if (con != nullptr) {
+					circuit->GetFactoryManager()->Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::BUILDPOWER,
+							CRecruitTask::Priority::NOW, con, fac->GetPos(frame), 64.f));
+					s.nextPlant = frame + FRAMES_PER_SEC * 45;
+					const std::string cn(con->GetDef()->GetName()), fn(fac->GetCircuitDef()->GetDef()->GetName());
+					circuit->LOG("[AIR END] ai=%d t=%d:%02d CONSTRUCTOR %s ordered at %s (no builder can make a T2 air plant)",
+							circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, cn.c_str(), fn.c_str());
+				} else {  // no factory of ours makes one -> build the (T1) air plant that does
+					CCircuitDef* plant = nullptr;
+					for (CCircuitDef& d : circuit->GetCircuitDefs()) {
+						if (d.IsMobile() || (d.GetMobileId() >= 0) || !d.IsAvailable(frame) || (facMgr->GetFactoryDef(&d) == nullptr)
+							|| (d.GetDef()->GetMinWaterDepth() > 0.f) || ((plant != nullptr) && (d.GetCostM() >= plant->GetCostM())))
+						{
+							continue;
+						}
+						bool canB = false;
+						for (CCircuitDef* b : builders) {
+							canB = canB || b->CanBuild(&d);
+						}
+						if (canB && (conFrom(&d) != nullptr)) {
+							plant = &d;
+						}
+					}
+					if (plant != nullptr) {
+						CCircuitDef* repr = facMgr->GetRepresenter(plant);
+						circuit->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::NOW, plant, base,
+								(repr != nullptr) ? repr : plant));
+						const std::string pn(plant->GetDef()->GetName());
+						circuit->LOG("[AIR END] ai=%d t=%d:%02d FEEDER PLANT %s ordered (to make an air constructor)",
+								circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, pn.c_str());
+					} else {
+						circuit->LOG("[AIR END] ai=%d t=%d:%02d NO-T2-BUILDER (no factory or plant can make one)",
+								circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30);
+					}
+				}
+			}
+		}
+		if (s.hold != wasHold) {
+			circuit->LOG("[AIR END] ai=%d t=%d:%02d HOLD %s", circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30,
+					s.hold ? "on (factories resume)" : "off");
+		}
+	} else if (!s.on) {
 		s.on = hasT2 && (income >= 150.f) && safe && (nearest > 0.30f * diag);
 	} else {
 		s.on = hasT2 && (income >= 100.f) && !hs.rebuild && (hs.threat < hs.army + 150.f) && (nearest > 0.20f * diag);
 	}
-	s.pause = s.on && (airFacs > 0);
+	s.pause = s.on && (t2Air > 0) && !s.hold  // batch16e: ground waits only once a T2 air plant is up
+			&& (getenv("BARB_ESCORT_TEST") == nullptr);  // batch17b: air as an add-on in the escort test
 	const int min = frame / (FRAMES_PER_SEC * 60);
 	if ((s.on != was) || (s.on && (min % 4 == 0) && (min != s.logMin))) {
 		s.logMin = min;
 		if (s.on && !was) {
 			s.sinceFrame = frame;
 		}
-		circuit->LOG("[AIR ENDGAME LOG] ai=%d min=%d %s income=%.0f nearest=%.0f diag=%.0f t2=%d airFacs=%d homeThreat=%.0f army=%.0f aa=%.0f",
+		circuit->LOG("[AIR ENDGAME LOG] ai=%d min=%d %s income=%.0f nearest=%.0f diag=%.0f t2=%d airFacs=%d t2Air=%d homeThreat=%.0f army=%.0f aa=%.0f kill3=%.0f lost3=%.0f leakAgo=%.0f v2=%d",
 				circuit->GetSkirmishAIId(), min, (s.on != was) ? (s.on ? "ON" : "OFF") : "still-on", income,
-				(nearest > 1e30f) ? -1.f : nearest, diag, hasT2 ? 1 : 0, airFacs, hs.threat, hs.army,
-				GetEnemyThreat(ROLE_TYPE(AA)));  // test-only
+				(nearest > 1e30f) ? -1.f : nearest, diag, hasT2 ? 1 : 0, airFacs, t2Air, hs.threat, hs.army,
+				GetEnemyThreat(ROLE_TYPE(AA)), kill3, lost3, (leakAgo > 1e8f) ? -1.f : leakAgo, v2 ? 1 : 0);  // test-only
 	}
 	return s.on;
 }

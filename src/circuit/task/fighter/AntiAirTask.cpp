@@ -5,6 +5,7 @@
  *      Author: rlcevg
  */
 
+#include "Log.h"
 #include "task/fighter/AntiAirTask.h"
 #include "map/ThreatMap.h"
 #include "module/MilitaryManager.h"
@@ -93,6 +94,59 @@ void CAntiAirTask::Start(CCircuitUnit* unit)
 	}
 }
 
+static float BarbWallEnv(const char* k, float d)  // batch17k [AIR WALL]
+{
+	const char* v = getenv(k);
+	return (v != nullptr) ? (float)atof(v) : d;
+}
+
+static unsigned BarbWallHash(const void* task)
+{
+	return (unsigned)(((size_t)task >> 4) * 2654435761u);
+}
+
+static bool BarbAirWall(CCircuitAI* circuit, const void* task, CCircuitUnit* leader)  // batch17k: does this fighter group hold the wall now
+{
+	const char* wa = getenv("BARB_AIRWALL_AI");
+	if (((wa != nullptr) && (atoi(wa) != circuit->GetSkirmishAIId())) || (leader == nullptr) || !leader->GetCircuitDef()->IsAbleToFly()) {
+		return false;
+	}
+	if ((float)(BarbWallHash(task) % 100) >= BarbWallEnv("BARB_AIRWALL_SHARE", 0.6f) * 100.f) {
+		return false;
+	}
+	struct SWall { int frame = -100000; float air = 0.f; bool on = false; };
+	static std::map<int, SWall> wall;
+	SWall& w = wall[circuit->GetSkirmishAIId()];
+	const int frame = circuit->GetLastFrame();
+	if (frame - w.frame > FRAMES_PER_SEC * 5) {
+		w.frame = frame;
+		w.air = 0.f;
+		for (auto& kv : circuit->GetEnemyInfos()) {
+			CCircuitDef* ed = kv.second->GetCircuitDef();
+			if ((ed != nullptr) && ed->IsAbleToFly() && !ed->IsBuilder()) {
+				w.air += ed->GetCostM();
+			}
+		}
+		const bool on = (w.air >= BarbWallEnv("BARB_AIRWALL_MIN", 300.f));
+		if (on != w.on) {
+			w.on = on;
+			circuit->LOG("[AIR WALL] ai=%d t=%d:%02d %s enemyAir=%.0f", circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, on ? "ON" : "OFF", w.air);
+		}
+	}
+	return w.on;
+}
+
+static AIFloat3 BarbAirWallPoint(CCircuitAI* circuit, const void* task, int frame)  // batch17k: next point on the ring
+{
+	const AIFloat3& b = circuit->GetSetupManager()->GetBasePos();
+	const float R = BarbWallEnv("BARB_AIRWALL_R", 1800.f);
+	const float a = 6.2831853f * (float)(((frame / (FRAMES_PER_SEC * 15)) + (int)(BarbWallHash(task) % 8)) % 8) / 8.f;
+	AIFloat3 p(b.x + R * cosf(a), b.y, b.z + R * sinf(a));
+	CTerrainManager::CorrectPosition(p);
+	p.y = circuit->GetMap()->GetElevationAt(p.x, p.z);
+	return p;
+}
+
 void CAntiAirTask::Update()
 {
 	++updCount;
@@ -176,6 +230,17 @@ void CAntiAirTask::Update()
 			Attack(frame);
 			return;
 		}
+	}
+
+	if ((GetTarget() == nullptr) && BarbAirWall(circuit, this, leader)) {  // batch17k [AIR WALL] patrol the ring instead of falling back
+		position = BarbAirWallPoint(circuit, this, frame);
+		const int wf = frame + FRAMES_PER_SEC * 60;
+		for (CCircuitUnit* unit : units) {
+			TRY_UNIT(circuit, unit,
+				unit->CmdFightTo(position, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, wf);
+			)
+		}
+		return;
 	}
 
 	if (!IsQueryReady(leader)) {
@@ -291,6 +356,8 @@ void CAntiAirTask::FindTarget()
 	const bool isLeashed = (getenv("BARB_NO_AA_LEASH") == nullptr);  // [AA LEASH] guard home and the army, no map-wide chases
 	const AIFloat3& basePos = circuit->GetSetupManager()->GetBasePos();
 	const float sqLeash = SQUARE(std::max(circuit->GetMilitaryManager()->GetBaseDefRange() * 1.2f, 1500.f));
+	const bool wallUnit = BarbAirWall(circuit, this, leader);  // batch17k [AIR WALL]
+	const float sqWall = SQUARE(BarbWallEnv("BARB_AIRWALL_CHASE", 2600.f));
 	const CCircuitAI::EnemyInfos& enemies = circuit->GetEnemyInfos();
 	for (auto& kv : enemies) {
 		CEnemyInfo* enemy = kv.second;
@@ -331,6 +398,9 @@ void CAntiAirTask::FindTarget()
 
 		const float sqDist = pos.SqDistance2D(ePos);
 		if (isLeashed && (ePos.SqDistance2D(basePos) > sqLeash) && (sqDist > SQUARE(900.f))) {  // [AA LEASH]
+			continue;
+		}
+		if (wallUnit && (ePos.SqDistance2D(basePos) > sqWall)) {  // batch17k: hold the wall, no chases outside it
 			continue;
 		}
 		if (minSqDist > sqDist) {

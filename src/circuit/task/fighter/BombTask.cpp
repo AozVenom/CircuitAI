@@ -28,6 +28,14 @@ namespace circuit {
 
 using namespace springai;
 
+void BarbScreenRequest(CCircuitAI* c, const AIFloat3& from, const AIFloat3& to, int bombers);  // CircuitAI.cpp batch16k [SCREEN]
+void BarbScreenDepart(CCircuitAI* c, const AIFloat3& from, const AIFloat3& to, int bombers);  // CircuitAI.cpp batch16l
+bool BarbPackageHold(CCircuitAI* c, const void* task, CCircuitUnit* leader, const std::set<CCircuitUnit*>& units, float maxPower);  // CircuitAI.cpp batch16n/o/p
+CEnemyInfo* BarbObjectiveTarget(CCircuitAI* c, const void* task, CCircuitUnit* leader, const std::set<CCircuitUnit*>& units, float maxPower);  // CircuitAI.cpp batch16o/p/q
+void BarbStrikeEngage(CCircuitAI* c, const void* task, CEnemyInfo* t, const std::set<CCircuitUnit*>& units);  // CircuitAI.cpp batch16q
+void BarbStrikePoint(CCircuitAI* c, const AIFloat3& pos);  // CircuitAI.cpp batch16o
+void BarbTargetCompare(CCircuitAI* c, CCircuitUnit* leader, CEnemyInfo* target, float maxPower, int bombers);  // batch16l
+
 CBombTask::CBombTask(ITaskModule* mgr, float powerMod)
 		: ISquadTask(mgr, FightType::BOMB, powerMod)
 {
@@ -123,6 +131,12 @@ void CBombTask::Update()
 		return;
 	}
 
+	const float barbPow = (leader != nullptr)  // batch16p: what BARb lets this group take on
+			? attackPower * ((leader->GetCircuitDef()->GetMinRange() > 300.0f) ? 4.0f : 1.0f) * powerMod : 0.f;
+	if (BarbPackageHold(circuit, this, leader, units, barbPow)) {  // batch16n [PACKAGE] wait over our base for a full package
+		return;
+	}
+
 	/*
 	 * Regroup if required
 	 */
@@ -159,11 +173,22 @@ void CBombTask::Update()
 	 * Update target
 	 */
 	FindTarget();
+	{  // batch16o [OBJECTIVE] economy/production/commander first
+		CEnemyInfo* obj = BarbObjectiveTarget(circuit, this, leader, units, barbPow);  // batch16p/q
+		if (obj != nullptr) {
+			SetTarget(obj);
+		}
+	}
 
 	const AIFloat3& startPos = leader->GetPos(frame);
 	state = State::ROAM;
 	if (GetTarget() != nullptr) {
 		state = State::ENGAGE;
+		BarbScreenRequest(circuit, startPos, GetTarget()->GetPos(), (int)units.size());  // batch16k [SCREEN]
+		BarbStrikePoint(circuit, GetTarget()->GetPos());  // batch16o [DISRUPT]
+		BarbStrikeEngage(circuit, this, GetTarget(), units);  // batch16q [STRIKE RESULT]
+		BarbTargetCompare(circuit, leader, GetTarget(), attackPower * ((leader->GetCircuitDef()->GetMinRange() > 300.0f) ? 4.0f : 1.0f)
+				* powerMod, (int)units.size());  // batch16l [TARGET CMP]
 		Attack(frame, GetTarget()->NotInRadarAndLOS() || (GetTarget()->GetCircuitDef() == nullptr)
 			|| !GetTarget()->GetCircuitDef()->IsMobile() || circuit->IsCheating());
 		return;
@@ -178,6 +203,7 @@ void CBombTask::Update()
 		return;
 	}
 
+	BarbScreenDepart(circuit, startPos, position, (int)units.size());  // batch16l [SCREEN] screen from the start of the flight
 	CPathFinder* pathfinder = circuit->GetPathfinder();
 	std::shared_ptr<IPathQuery> query = pathfinder->CreatePathSingleQuery(
 			leader, circuit->GetThreatMap(),
