@@ -177,6 +177,7 @@ void CDefendTask::Update()
 	/*
 	 * Merge tasks if possible
 	 */
+if (leader == nullptr) { return; }  // batch17m crash fix
 	ISquadTask* task = GetMergeTask();
 	if (task != nullptr) {
 		task->Merge(this);

@@ -219,6 +219,7 @@ ISquadTask* ISquadTask::CheckMergeTask()
 
 ISquadTask* ISquadTask::GetMergeTask()
 {
+if (leader == nullptr) { return nullptr; }  // batch17m crash fix
 	if (updCount % 32 == 1) {
 		return IsMergeSafe() ? CheckMergeTask() : nullptr;
 	}
@@ -227,6 +228,7 @@ ISquadTask* ISquadTask::GetMergeTask()
 
 bool ISquadTask::IsMustRegroup()
 {
+if (leader == nullptr) { return false; }  // batch17m crash fix
 	if ((State::ENGAGE == state) || (updCount % 16 != 15)) {
 		return false;
 	}
