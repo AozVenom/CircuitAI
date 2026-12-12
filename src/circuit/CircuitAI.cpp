@@ -35,6 +35,7 @@
 #include "unit/enemy/EnemyManager.h"  // batch16
 #include "unit/action/TravelAction.h"  // batch16n
 #include "task/fighter/SquadTask.h"  // batch17a
+#include "map/InfluenceMap.h"  // batch17o [CLEANUP]
 #include <cstdlib>  // batch13
 #include <cstring>  // batch13
 #include <array>  // batch12
@@ -1789,6 +1790,202 @@ static void BarbOpCheck(CCircuitAI* c, int frame)
 	}
 }
 
+// batch17o [CLEANUP] (17q) cleanup crews: every 15s find the richest safe wreck field and post an area-reclaim job
+// (plus area-resurrect when we own rez bots). Builders join it like any job; it keeps cleaning nearby wrecks.
+static void BarbCleanupTick(CCircuitAI* c, int frame)
+{
+	struct SField {
+		AIFloat3 pos;
+		int until;
+		IBuilderTask* task;  // only compared against the live task set, never dereferenced unless found there
+	};
+	static std::map<int, std::vector<SField>> fields;
+	static std::map<int, int> next;
+	const int ai = c->GetSkirmishAIId();
+	int& nx = next[ai];
+	if (frame < nx) {
+		return;
+	}
+	nx = frame + FRAMES_PER_SEC * 15;
+	const char* vm = getenv("BARB_CLEANUP_MINUTE");
+	const int startMin = (vm != nullptr) ? atoi(vm) : 8;
+	if ((frame < FRAMES_PER_SEC * 60 * startMin) || BarbOffAI(c, "BARB_NO_CLEANUP")) {
+		return;
+	}
+	CEconomyManager* em = c->GetEconomyManager();
+	CBuilderManager* bm = c->GetBuilderManager();
+	std::vector<SField>& fl = fields[ai];
+	const std::set<IBuilderTask*>& live = bm->GetTasks(IBuilderTask::BuildType::RECLAIM);
+	int onField = 0;
+	for (auto it = fl.begin(); it != fl.end();) {
+		if ((frame > it->until) || (live.find(it->task) == live.end())) {
+			it = fl.erase(it);  // done, aborted or timed out: the slot opens for a new field
+		} else {
+			onField += (int)it->task->GetAssignees().size();
+			++it;
+		}
+	}
+	static std::map<int, int> lastStatus;
+	int& ls = lastStatus[ai];
+	if (frame - ls >= FRAMES_PER_SEC * 60) {
+		ls = frame;
+		c->LOG("[CLEANUP STATUS] ai=%d t=%d:%02d fields=%d workersOnFields=%d workers=%d metalIncome=%.1f", ai,
+				frame / 1800, frame % 1800 / 30, (int)fl.size(), onField, (int)bm->GetWorkerCount(), em->GetAvgMetalIncome());
+	}
+	const int workers = (int)bm->GetWorkerCount();
+	// batch17o4: builders pick jobs by distance, so far fields never get taken: send a crew directly
+	const int crew = std::min(4, std::max(2, workers / 8));
+	for (SField& f : fl) {
+		const int have = (int)f.task->GetAssignees().size();
+		if (have >= crew) {
+			continue;
+		}
+		std::vector<std::pair<float, CCircuitUnit*>> cands;
+		for (auto& kv : c->GetTeamUnits()) {
+			CCircuitUnit* u = kv.second;
+			CCircuitDef* d = u->GetCircuitDef();
+			IUnitTask* t = u->GetTask();
+			if ((d == nullptr) || (t == nullptr) || !u->IsFinished() || !d->IsMobile() || d->IsRoleComm()
+				|| !d->IsAbleToReclaim() || u->IsAttrBase())
+			{
+				continue;
+			}
+			bool lowValue = (t->GetType() == IUnitTask::Type::IDLE);
+			if (t->GetType() == IUnitTask::Type::BUILDER) {
+				const IBuilderTask::BuildType bt = static_cast<IBuilderTask*>(t)->GetBuildType();
+				lowValue = (bt == IBuilderTask::BuildType::PATROL) || (bt == IBuilderTask::BuildType::GUARD)
+						|| (bt == IBuilderTask::BuildType::WAIT);
+			}
+			if (!lowValue) {
+				continue;
+			}
+			const float d2 = u->GetPos(frame).SqDistance2D(f.pos);
+			if (d2 < SQUARE(5000.f)) {
+				cands.push_back({d2, u});
+			}
+		}
+		std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+		int sent = 0;
+		for (auto& cd : cands) {
+			if (have + sent >= crew) {
+				break;
+			}
+			if (!f.task->CanAssignTo(cd.second)) {
+				continue;
+			}
+			const int uid = cd.second->GetId();
+			IUnitTask* oldTask = cd.second->GetTask();
+			IBuilderTask* ft = f.task;
+			c->GetScheduler()->RunJobAfter(CScheduler::GameJob([c, uid, oldTask, ft]() {
+				CCircuitUnit* unit = c->GetTeamUnit(uid);
+				CBuilderManager* bm2 = c->GetBuilderManager();
+				const std::set<IBuilderTask*>& live2 = bm2->GetTasks(IBuilderTask::BuildType::RECLAIM);
+				if ((unit == nullptr) || (unit->GetTask() != oldTask) || (live2.find(ft) == live2.end())) {
+					return;
+				}
+				bm2->AssignTask(unit, ft);
+			}), 1);
+			++sent;
+		}
+		if (sent > 0) {
+			c->LOG("[CLEANUP CREW] ai=%d t=%d:%02d field=(%.0f,%.0f) sent=%d had=%d candidates=%d", ai, frame / 1800,
+					frame % 1800 / 30, f.pos.x, f.pos.z, sent, have, (int)cands.size());
+		}
+	}
+	const int cap = std::min(3, 1 + workers / 12);
+	if (em->IsMetalFull() || (workers < 4) || ((int)fl.size() >= cap)) {
+		return;
+	}
+	std::vector<std::pair<AIFloat3, float>> wrecks;
+	c->GetCallback()->GetWreckMetal(wrecks, em->GetMetalRes()->GetResourceId(), 20.f);
+	const float cell = 600.f;
+	struct SCell {
+		float m = 0.f, x = 0.f, z = 0.f;
+		int n = 0;
+		int seen = 0;
+	};
+	// batch17o2: wrecks are only visible in line of sight, so remember fields seen in the last 5 minutes
+	static std::map<int, std::map<long, SCell>> memory;
+	std::map<long, SCell>& cells = memory[ai];
+	std::map<long, SCell> now;
+	for (const auto& w : wrecks) {
+		const long key = (long)(w.first.x / cell) * 100000L + (long)(w.first.z / cell);
+		SCell& sc = now[key];
+		sc.m += w.second;
+		sc.x += w.first.x * w.second;
+		sc.z += w.first.z * w.second;
+		++sc.n;
+		sc.seen = frame;
+	}
+	for (auto& kv : now) {
+		cells[kv.first] = kv.second;
+	}
+	for (auto it = cells.begin(); it != cells.end();) {
+		it = (frame - it->second.seen > FRAMES_PER_SEC * 300) ? cells.erase(it) : std::next(it);
+	}
+	if (cells.empty()) {
+		return;
+	}
+	const char* vmin = getenv("BARB_CLEANUP_MIN");
+	const float minField = (vmin != nullptr) ? (float)atof(vmin) : 800.f;
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	CThreatMap* threatMap = c->GetThreatMap();
+	CInfluenceMap* inflMap = c->GetInflMap();
+	float best = 0.f, bestM = 0.f;
+	int bestN = 0;
+	AIFloat3 bestPos = -RgtVector;
+	for (auto& kv : cells) {
+		const SCell& sc = kv.second;
+		if (sc.m < minField) {
+			continue;
+		}
+		AIFloat3 p(sc.x / sc.m, 0.f, sc.z / sc.m);
+		CTerrainManager::CorrectPosition(p);
+		bool taken = false;
+		for (const SField& f : fl) {
+			if (f.pos.SqDistance2D(p) < SQUARE(900.f)) {
+				taken = true;
+				break;
+			}
+		}
+		if (taken || (threatMap->GetBuilderThreatAt(p) > 1.f) || (inflMap->GetEnemyInflAt(p) > INFL_EPS)) {  // batch17o2 memory
+			continue;
+		}
+		const char* vr = getenv("BARB_CLEANUP_R");  // batch17o3: near home only, near fields win
+		const float maxR = (vr != nullptr) ? (float)atof(vr) : 4500.f;
+		const float dBase = p.distance2D(base);
+		if (dBase > maxR) {
+			continue;
+		}
+		const float score = sc.m / (1.f + dBase / 1500.f);
+		if (score > best) {
+			best = score;
+			bestM = sc.m;
+			bestN = sc.n;
+			bestPos = p;
+		}
+	}
+	if (!geom::is_valid(bestPos)) {
+		return;
+	}
+	IBuilderTask* ft = bm->Enqueue(TaskB::Reclaim(IBuilderTask::Priority::HIGH, bestPos, bestM, FRAMES_PER_SEC * 240, 450.f));
+	int rez = 0;
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if ((d != nullptr) && d->IsAbleToResurrect() && !d->IsBuilder()) {
+			++rez;
+		}
+	}
+	if (rez > 0) {
+		bm->Enqueue(TaskB::Resurrect(IBuilderTask::Priority::HIGH, bestPos, bestM, FRAMES_PER_SEC * 240, 450.f));
+	}
+	fl.push_back({bestPos, frame + FRAMES_PER_SEC * 240, ft});
+	cells.erase((long)(bestPos.x / cell) * 100000L + (long)(bestPos.z / cell));  // batch17o2: posted, forget it
+	c->LOG("[CLEANUP] ai=%d t=%d:%02d field=(%.0f,%.0f) dist=%.0f metal=%.0f wrecks=%d rezBots=%d fields=%d workers=%d",
+			ai, frame / 1800, frame % 1800 / 30, bestPos.x, bestPos.z, bestPos.distance2D(base), bestM, bestN, rez,
+			(int)fl.size(), workers);
+}
+
 static void BarbMeasureTick(CCircuitAI* c, int frame)
 {
 	if ((frame <= 0) || ((frame + c->GetSkirmishAIId() * 7) % FRAMES_PER_SEC != 0)) {
@@ -1800,6 +1997,7 @@ static void BarbMeasureTick(CCircuitAI* c, int frame)
 	BarbDisruptLog(c, frame);  // batch16o [DISRUPT]
 	BarbStrikeClose(c, frame);  // batch16q [STRIKE RESULT]
 	BarbOpCheck(c, frame);  // batch17a [OP CHECK]
+	BarbCleanupTick(c, frame);  // batch17o [CLEANUP]
 	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
 	for (auto& kv : c->GetEnemyInfos()) {
 		CEnemyInfo* e = kv.second;

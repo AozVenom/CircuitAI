@@ -27,6 +27,16 @@
 
 #include <map>  // [COMM LEASH]
 
+#include "map/ThreatMap.h"  // batch17o [COMM ESCAPE]
+#include "Log.h"  // batch17o: circuit->LOG
+#include "unit/enemy/EnemyManager.h"  // batch17o
+#include <cstring>  // batch17o
+#include <string>  // batch17o
+#include "map/InfluenceMap.h"  // batch17o
+#include "task/RetreatTask.h"  // batch17o
+#include <set>  // batch17o
+#include <cstdlib>  // batch17o
+#include <cmath>  // batch17o
 #include "AISCommands.h"
 
 namespace circuit {
@@ -126,6 +136,57 @@ struct SHomeState {
 	bool recovering = false;
 };
 static std::map<int, SHomeState> homeStates;
+// batch17o [COMM ESCAPE] (17o) base overrun by a force the commander can't fight -> run to the safest own spot
+struct SCommEscape {
+	int until = -1;
+	AIFloat3 pos = -RgtVector;
+	int lastLog = -100000;
+	int started = -1;
+	float hp[3] = {1.f, 1.f, 1.f};  // batch17o4: commander health 2s, 4s, 6s ago (ring)
+	int hpI = 0;
+};
+static std::map<int, SCommEscape> commEscapes;
+// batch17o [ENDGAME] (17p) known rivals left: fewer rivals -> smaller home reserve
+struct SEndgame {
+	int known = 0;
+	int maxKnown = 0;
+	int level = 0;
+	int lowSince = -1;  // batch17o2: frame the conditions first fell below the current level
+};
+static std::map<int, SEndgame> endgames;
+static float BarbEnvF(const char* name, float def)  // batch17o
+{
+	const char* v = getenv(name);
+	return (v != nullptr) ? (float)atof(v) : def;
+}
+static bool BarbOffCT(const CCircuitAI* c, const char* name)  // batch17o: set = off; "ai3,ai5" = off for those AIs
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos)  // batch17o: used by RetreatTask
+{
+	auto it = commEscapes.find(c->GetSkirmishAIId());
+	if ((it == commEscapes.end()) || (c->GetLastFrame() > it->second.until) || !geom::is_valid(it->second.pos)) {
+		return false;
+	}
+	if (pos != nullptr) {
+		*pos = it->second.pos;
+	}
+	return true;
+}
+static int BarbEndgameLevel(CCircuitAI* c)  // batch17o
+{
+	auto it = endgames.find(c->GetSkirmishAIId());
+	return (it == endgames.end()) ? 0 : it->second.level;
+}
 
 // [SAFE RADIUS] Starts tight (tighter for exposed spawns), widens with porc near base, game time and
 // quiet time (no enemies at base), collapses while the base is under attack. Recomputed every 2s per AI.
@@ -244,6 +305,173 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				}
 			}), 1);
 		}
+		if (!BarbOffCT(circuit, "BARB_NO_COMM_ESCAPE")) {  // batch17o [COMM ESCAPE]
+			SCommEscape& ce = commEscapes[circuit->GetSkirmishAIId()];
+			const float R = BarbEnvF("BARB_ESCAPE_R", 1100.f);
+			float foe = 0.f, foeMax = 0.f, own = 0.f;
+			AIFloat3 foeC(0.f, 0.f, 0.f);
+			for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+				const CEnemyUnit* e = ekv.second;
+				if (e->IsHidden() || !e->IsInRadarOrLOS()) continue;
+				const CCircuitDef* ed = e->GetCircuitDef();
+				if ((ed == nullptr) || !ed->IsMobile() || !ed->IsAttacker() || ed->IsAbleToFly()) continue;
+				const AIFloat3& ep = e->GetPos();
+				if (ep.SqDistance2D(basePos) > SQUARE(R)) continue;
+				const float ec = ed->IsRoleComm() ? std::min(e->GetCost(), 300.f) : std::max(e->GetCost(), 1.f);
+				foe += ec;
+				foeMax = std::max(foeMax, ec);
+				foeC.x += ep.x * ec;
+				foeC.z += ep.z * ec;
+			}
+			for (const auto& ukv : circuit->GetTeamUnits()) {
+				CCircuitUnit* u = ukv.second;
+				CCircuitDef* d = u->GetCircuitDef();
+				if ((d == nullptr) || !u->IsFinished() || d->IsRoleComm() || !d->IsAttacker() || d->IsAbleToFly()) continue;
+				if (u->GetPos(frame).SqDistance2D(basePos) < SQUARE(R)) {
+					own += d->GetCostM();
+				}
+			}
+			const float minPow = BarbEnvF("BARB_ESCAPE_MIN", 1500.f);
+			// batch17o3: a wounded commander also runs from a small raid that outweighs what is left at home
+			float commHp = 1.f;
+			AIFloat3 hurtPos = -RgtVector;
+			for (int cid : commIds) {
+				CCircuitUnit* cu = circuit->GetTeamUnit(cid);
+				if ((cu != nullptr) && (cu->GetPos(frame).SqDistance2D(basePos) < SQUARE(R))) {
+					const float hp = cu->GetHealthPercent();
+					if (hp < commHp) {
+						commHp = hp;
+						hurtPos = cu->GetPos(frame);
+					}
+				}
+			}
+			// batch17o4: health 6s ago vs now -> fast loss means something (maybe unseen) is killing it
+			const float hpOld = ce.hp[ce.hpI];
+			ce.hp[ce.hpI] = commHp;
+			ce.hpI = (ce.hpI + 1) % 3;
+			const bool dropping = (hpOld - commHp >= BarbEnvF("BARB_ESCAPE_DROP", 0.1f));
+			const float hurtHp = BarbEnvF("BARB_ESCAPE_HP", 0.6f);
+			const bool bigHit = (foe >= std::max(minPow, 1.5f * own + 300.f)) && ((foeMax >= 500.f) || (foe >= 2.f * minPow));
+			const bool hurtHit = (commHp < hurtHp) && ((foe >= std::max(300.f, 1.2f * own)) || dropping);  // batch17o4
+			const bool overrun = (frame > FRAMES_PER_SEC * 60 * 6) && (bigHit || hurtHit);
+			if (overrun) {
+				if (foe >= 1.f) {
+					foeC.x /= foe;
+					foeC.z /= foe;
+				} else {  // batch17o4: attackers unseen -> get away from where it is being hit
+					foeC = geom::is_valid(hurtPos) ? hurtPos : basePos;
+				}
+				foeC.y = basePos.y;
+				const bool fresh = (frame > ce.until);
+				ce.until = frame + FRAMES_PER_SEC * 30;
+				if (fresh) {
+					ce.started = frame;
+				}
+				// candidates: own buildings and army away from the attackers; lowest builder threat wins, then closest
+				CThreatMap* threatMap = circuit->GetThreatMap();
+				CCircuitUnit* anchorU = (s.anchor >= 0) ? circuit->GetTeamUnit(s.anchor) : nullptr;
+				const AIFloat3 from = (anchorU != nullptr) ? anchorU->GetPos(frame) : basePos;
+				const float away = BarbEnvF("BARB_ESCAPE_AWAY", 1800.f);
+				float best = std::numeric_limits<float>::max();
+				AIFloat3 bestPos = -RgtVector;
+				auto consider = [&](AIFloat3 p, float bonus) {
+					CTerrainManager::CorrectPosition(p);
+					if (p.SqDistance2D(foeC) < SQUARE(away)) return;
+					const float d = p.distance2D(from);
+					if (d > 6000.f) return;
+					const float thr = std::max(0.f, threatMap->GetBuilderThreatAt(p));
+					const float score = thr * 10.f + d * 0.001f - bonus;
+					if (score < best) {
+						best = score;
+						bestPos = p;
+					}
+				};
+				int seen = 0;
+				for (const auto& ukv : circuit->GetTeamUnits()) {
+					CCircuitUnit* u = ukv.second;
+					CCircuitDef* d = u->GetCircuitDef();
+					if ((d == nullptr) || !u->IsFinished() || d->IsRoleComm() || d->IsAbleToFly()) continue;
+					if ((++seen % 3) != 0) continue;  // sample: bounded CPU
+					consider(u->GetPos(frame), (d->IsMobile() && d->IsAttacker()) ? 0.5f : 0.f);
+				}
+				const float ang0 = atan2f(from.z - foeC.z, from.x - foeC.x);
+				for (int k = 0; k < 8; ++k) {
+					const float a = ang0 + 0.785398f * (float)k;
+					consider(AIFloat3(from.x + 2000.f * cosf(a), from.y, from.z + 2000.f * sinf(a)), 0.f);
+				}
+				if (geom::is_valid(bestPos)) {
+					ce.pos = bestPos;
+				}
+				if (fresh || (frame - ce.lastLog > FRAMES_PER_SEC * 10)) {
+					ce.lastLog = frame;
+					circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d %s why=%s hp=%.2f foe=%.0f foeMax=%.0f own=%.0f to=(%.0f,%.0f) dist=%.0f",
+							circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, fresh ? "START" : "hold",
+							bigHit ? "big" : ((foe >= 1.f) ? "hurt" : "unseen"), commHp, foe, foeMax, own, ce.pos.x, ce.pos.z, geom::is_valid(ce.pos) ? ce.pos.distance2D(from) : -1.f);
+				}
+				if (geom::is_valid(ce.pos)) {
+					for (int cid : commIds) {
+						CCircuitUnit* cu = circuit->GetTeamUnit(cid);
+						if ((cu == nullptr) || (cu->GetTask() == nullptr) || (cu->GetTask()->GetType() == IUnitTask::Type::RETREAT)
+							|| (cu->GetPos(frame).SqDistance2D(ce.pos) < SQUARE(600.f)))
+						{
+							continue;
+						}
+						IUnitTask* oldTask = cu->GetTask();
+						circuit->GetScheduler()->RunJobAfter(CScheduler::GameJob([circuit, cid, oldTask]() {
+							CCircuitUnit* unit = circuit->GetTeamUnit(cid);
+							if ((unit == nullptr) || (unit->GetTask() != oldTask)) {
+								return;
+							}
+							CBuilderManager* builderMgr = circuit->GetBuilderManager();
+							CRetreatTask* task = builderMgr->EnqueueRetreat();
+							builderMgr->AssignTask(unit, task);
+						}), 1);
+					}
+				}
+			} else if ((ce.started >= 0) && (frame > ce.until)) {
+				circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d END after=%ds", circuit->GetSkirmishAIId(), frame / 1800,
+						frame % 1800 / 30, (frame - ce.started) / FRAMES_PER_SEC);
+				ce.started = -1;
+			}
+		}
+		if (!BarbOffCT(circuit, "BARB_NO_ENDGAME")) {  // batch17o [ENDGAME] known rivals (players with a known building)
+			SEndgame& eg = endgames[circuit->GetSkirmishAIId()];
+			std::set<int> rivalSet;
+			for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+				const CEnemyUnit* e = ekv.second;
+				const CCircuitDef* ed = e->GetCircuitDef();
+				if ((ed != nullptr) && !ed->IsMobile()) {
+					rivalSet.insert(e->GetAllyTeam());
+				}
+			}
+			eg.known = (int)rivalSet.size();
+			eg.maxKnown = std::max(eg.maxKnown, eg.known);
+			const float minuteNow = frame / (FRAMES_PER_SEC * 60.f);
+			const float army = circuit->GetMilitaryManager()->GetArmyCost();
+			const float foeArmy = std::max(1.f, circuit->GetEnemyManager()->GetEnemyMobileCost());
+			int level = 0;
+			// batch17o2: known=0 means we lost track, not that everyone died; and never ease off while losing
+			if ((minuteNow >= 20.f) && (eg.known >= 1) && (eg.maxKnown - eg.known >= 2) && (army >= foeArmy)) {
+				level = (eg.known <= 1) ? 2 : (eg.known <= 2) ? 1 : 0;
+			}
+			if ((minuteNow >= 25.f) && (army >= 3000.f) && (army >= 2.5f * foeArmy)) {
+				level = std::max(level, 1);
+			}
+			if (level >= eg.level) {
+				eg.lowSince = -1;
+			} else if (eg.lowSince < 0) {
+				eg.lowSince = frame;
+			}
+			if ((level < eg.level) && (frame - eg.lowSince < FRAMES_PER_SEC * 60)) {
+				level = eg.level;  // batch17o2: hold the level for 60s before dropping (no flapping)
+			}
+			if (level != eg.level) {
+				circuit->LOG("[ENDGAME LOG] ai=%d t=%d:%02d level %d->%d known=%d maxKnown=%d army=%.0f foeArmy=%.0f",
+						circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, eg.level, level, eg.known, eg.maxKnown,
+						army, foeArmy);
+				eg.level = level;
+			}
+		}
 		{  // [HOME RESERVE]
 			SHomeState& h = homeStates[circuit->GetSkirmishAIId()];
 			h.exposed = exposed;
@@ -319,8 +547,17 @@ CCombatTask::SHomeReserve CCombatTask::GetHomeReserve(CCircuitAI* circuit)
 	}
 	r.threat = recentHit ? 1.2f * h.peakPressure : 0.f;
 	r.porc = 0.5f * h.defCost;
+	// batch17o [ENDGAME] (17p) few rivals left / far stronger army: keep less at home (a real hit on base still counts)
+	const int egLevel = BarbEndgameLevel(circuit);
+	float capShare = 0.6f;
+	if (egLevel > 0) {
+		r.floorShare *= (egLevel >= 2) ? 0.25f : 0.5f;
+		if (!recentHit) {
+			capShare = (egLevel >= 2) ? 0.25f : 0.4f;
+		}
+	}
 	const float floorCost = r.floorShare * r.army - (r.rebuild ? 0.f : r.porc);
-	r.target = std::max(0.f, std::min(0.6f * r.army, std::max(floorCost, r.threat - r.porc)));
+	r.target = std::max(0.f, std::min(capShare * r.army, std::max(floorCost, r.threat - r.porc)));
 	return r;
 }
 

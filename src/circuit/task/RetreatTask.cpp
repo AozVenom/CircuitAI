@@ -32,6 +32,8 @@ namespace circuit {
 
 using namespace springai;
 
+bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos);  // batch17o [COMM ESCAPE] in CombatTask.cpp
+
 CRetreatTask::CRetreatTask(ITaskModule* mgr, int timeout)
 		: IUnitTask(mgr, Priority::NORMAL, Type::RETREAT, timeout)
 		, repairer(nullptr)
@@ -174,6 +176,11 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 		if (endPos.SqDistance2D(homePos) > SQUARE(CCombatTask::GetCommSafeRadius(circuit, unit))) {
 			endPos = homePos;
 		}
+		AIFloat3 escPos;  // batch17o [COMM ESCAPE] base overrun: run to the escape point instead of home
+		if (BarbCommEscape(circuit, &escPos)) {
+			endPos = escPos;
+			range = pathfinder->GetSquareSize() * 4;
+		}
 	}
 
 //	const float minThreat = circuit->GetThreatMap()->GetUnitThreat(unit) * 0.125f;
@@ -208,12 +215,13 @@ void CRetreatTask::Update()
 			fprintf(stderr, "[CLOAK LOG] ai=%d frame=%d drop cloak: cost=%.0f income=%.0f\n", circuit->GetSkirmishAIId(),
 					frame, cdef->GetCloakCost(), circuit->GetEconomyManager()->GetAvgEnergyIncome());  // [CLOAK LOG] - REMOVE BEFORE UPSTREAM
 		}
-		if (isRepaired && !unit->IsDisarmed(frame)) {
+		const bool escaping = cdef->IsRoleComm() && BarbCommEscape(circuit, nullptr);  // batch17o
+		if (isRepaired && !unit->IsDisarmed(frame) && !escaping) {
 			Recovered(unit);
 		} else if (unit->IsForceUpdate(frame) || isExecute) {
 			Start(unit);
 		} else if ((circuit->GetBindedRole(cdef->GetMainRole()) == ROLE_TYPE(BUILDER))
-			&& (!cdef->IsRoleComm() || (healthPerc >= cdef->GetRetreat()))
+			&& (!cdef->IsRoleComm() || ((healthPerc >= cdef->GetRetreat()) && !escaping))  // batch17o
 			&& (circuit->GetInflMap()->GetEnemyInflAt(unit->GetPos(frame)) < INFL_EPS))
 		{
 			Recovered(unit);
@@ -267,6 +275,10 @@ void CRetreatTask::OnUnitIdle(CCircuitUnit* unit)
 		const AIFloat3& homePos = circuit->GetSetupManager()->GetBasePos();
 		if (haven.SqDistance2D(homePos) > SQUARE(CCombatTask::GetCommSafeRadius(circuit, unit))) {
 			haven = homePos;
+		}
+		AIFloat3 escPos;  // batch17o [COMM ESCAPE]
+		if (BarbCommEscape(circuit, &escPos)) {
+			haven = escPos;
 		}
 	}
 

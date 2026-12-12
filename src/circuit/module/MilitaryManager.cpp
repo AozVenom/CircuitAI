@@ -1551,8 +1551,21 @@ static void BarbAaHome(CCircuitAI* circuit)
 		return;
 	}
 	const bool isAirEnd = circuit->GetEnemyManager()->IsAirEndgame();  // [AA HOME T2] more AA, incl. long range, in the endgame
-	const int target = isAirEnd ? std::min(24, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 15.f))
-	                            : std::min(10, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 20.f));
+	// batch17o [AA EVIDENCE] (17t) no home AA until enemy air is actually seen; cheap rocket towers first,
+	// SAM/Chainsaw once real air shows up, flak only against a big air force. Old behaviour: BARB_AA_HOME_OLD=1
+	static std::map<int, float> airSeenMax;
+	float& airSeen = airSeenMax[circuit->GetSkirmishAIId()];
+	airSeen = std::max(airSeen, circuit->GetEnemyManager()->GetEnemyCost(ROLE_TYPE(AIR)));
+	const bool aaOld = BarbOff(circuit, "BARB_AA_HOME_OLD");
+	if (!aaOld && !isAirEnd && (airSeen < 100.f)) {  // a lone scout plane is not an air threat
+		return;
+	}
+	const int aaTier = (aaOld || isAirEnd || (airSeen >= 2500.f)) ? 2 : (airSeen >= 600.f) ? 1 : 0;
+	int target = isAirEnd ? std::min(24, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 15.f))
+	                      : std::min(10, 1 + (int)(ecoMgr->GetAvgMetalIncome() / 20.f));
+	if (!aaOld && !isAirEnd) {
+		target = std::min(target, 1 + (int)(airSeen / 500.f));  // batch17o: scale with the air we have seen
+	}
 	int have = 0;
 	std::vector<AIFloat3> anchors = {circuit->GetSetupManager()->GetBasePos()};
 	for (const auto& kv : circuit->GetTeamUnits()) {
@@ -1578,7 +1591,11 @@ static void BarbAaHome(CCircuitAI* circuit)
 	pos.x += 260.f * cosf(ang);
 	pos.z += 260.f * sinf(ang);
 	CTerrainManager::CorrectPosition(pos);
-	static const char* prefs[] = {"armflak", "corflak", "armcir", "cormadsam", "armrl", "corrl"};
+	static const char* prefs2[] = {"armflak", "corflak", "armcir", "cormadsam", "armrl", "corrl"};
+	static const char* prefs1[] = {"armcir", "cormadsam", "armrl", "corrl"};  // batch17o
+	static const char* prefs0[] = {"armrl", "corrl"};  // batch17o
+	const char* const* prefs = (aaTier >= 2) ? prefs2 : (aaTier == 1) ? prefs1 : prefs0;
+	const int nPrefs = (aaTier >= 2) ? 6 : (aaTier == 1) ? 4 : 2;
 	CCircuitDef* aaDef = nullptr;
 	if (isAirEnd && (have % 4 == 3)) {  // [AA HOME T2] every 4th: long-range AA at the base core
 		AIFloat3 core = anchors[0];
@@ -1594,7 +1611,8 @@ static void BarbAaHome(CCircuitAI* circuit)
 			}
 		}
 	}
-	for (const char* name : prefs) {
+	for (int pi = 0; pi < nPrefs; ++pi) {  // batch17o
+		const char* name = prefs[pi];
 		if (aaDef != nullptr) {  // [AA HOME T2] long-range AA already picked
 			break;
 		}
@@ -1609,8 +1627,8 @@ static void BarbAaHome(CCircuitAI* circuit)
 	}
 	builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::DEFENCE, IBuilderTask::Priority::NORMAL,
 			aaDef, pos, SQUARE_SIZE * 4, true));
-	circuit->LOG("[AA HOME LOG] ai=%d min=%d queued %s (%d of target %d)", circuit->GetSkirmishAIId(),
-			frame / (FRAMES_PER_SEC * 60), aaDef->GetDef()->GetName(), have + 1, target);  // test-only
+	circuit->LOG("[AA HOME LOG] ai=%d min=%d queued %s (%d of target %d) tier=%d airSeen=%.0f", circuit->GetSkirmishAIId(),
+			frame / (FRAMES_PER_SEC * 60), aaDef->GetDef()->GetName(), have + 1, target, aaTier, airSeen);  // test-only batch17o
 }
 
 void CMilitaryManager::UpdateDefenceTasks()

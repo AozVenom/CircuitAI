@@ -11,6 +11,8 @@
 
 #include "SSkirmishAICallback.h"	// "direct" C API
 #include "WrappUnit.h"
+#include <map>  // batch17o [CLEANUP]
+#include <vector>  // batch17o
 
 namespace circuit {
 
@@ -189,6 +191,38 @@ int COOAICallback::Unit_GetDefId(int unitId) const
 bool COOAICallback::Unit_HasCommands(int unitId) const
 {
 	return sAICallback->Unit_getCurrentCommands(skirmishAIId, unitId) > 0;
+}
+
+int COOAICallback::GetWreckMetal(std::vector<std::pair<AIFloat3, float>>& out, int metalResId, float minMetal) const  // batch17o [CLEANUP]
+{
+	static std::map<int, float> defMetal;  // featureDefId -> metal when whole
+	const int n = sAICallback->getFeatures(skirmishAIId, nullptr, 1 << 30);  // batch17o2: engine stops at max, -1 gave 0
+	if (n <= 0) {
+		return 0;
+	}
+	std::vector<int> ids(n);
+	const int got = sAICallback->getFeatures(skirmishAIId, ids.data(), n);
+	for (int i = 0; (i < got) && (i < n); ++i) {
+		const int defId = sAICallback->Feature_getDef(skirmishAIId, ids[i]);
+		if (defId < 0) {
+			continue;
+		}
+		auto it = defMetal.find(defId);
+		if (it == defMetal.end()) {
+			it = defMetal.emplace(defId, sAICallback->FeatureDef_getContainedResource(skirmishAIId, defId, metalResId)).first;
+		}
+		if (it->second < minMetal) {
+			continue;
+		}
+		const float m = it->second * sAICallback->Feature_getReclaimLeft(skirmishAIId, ids[i]);
+		if (m < minMetal) {
+			continue;
+		}
+		float p[3];
+		sAICallback->Feature_getPosition(skirmishAIId, ids[i], p);
+		out.emplace_back(AIFloat3(p[0], p[1], p[2]), m);
+	}
+	return (int)out.size();
 }
 
 bool COOAICallback::Feature_IsResurrectable(int featureId) const

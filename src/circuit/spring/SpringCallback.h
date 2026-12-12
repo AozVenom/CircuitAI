@@ -69,6 +69,8 @@ public:
 	bool Unit_HasCommands(int unitId) const;
 
 	bool Feature_IsResurrectable(int featureId) const;
+	// batch17q [CLEANUP] all wrecks with at least minMetal metal left: (position, metal)
+	int GetWreckMetal(std::vector<std::pair<springai::AIFloat3, float>>& out, int metalResId, float minMetal) const;
 
 	bool UnitDef_HasYardMap(int unitDefId) const;
 
