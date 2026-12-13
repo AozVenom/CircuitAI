@@ -105,7 +105,7 @@ static unsigned BarbWallHash(const void* task)
 	return (unsigned)(((size_t)task >> 4) * 2654435761u);
 }
 
-void BarbAirWallInfo(CCircuitAI* c, float* near, float* close, float* signAge);  // EnemyManager.cpp batch17o5b
+void BarbAirWallInfo(CCircuitAI* c, float* nearOut, float* closeOut, float* signAge);  // fixwin  // EnemyManager.cpp batch17o5b
 int BarbEndgameLevelPub(CCircuitAI* c);  // CombatTask.cpp batch17o5b
 static bool BarbAirWall(CCircuitAI* circuit, const void* task, CCircuitUnit* leader)  // batch17k: does this fighter group hold the wall now
 {

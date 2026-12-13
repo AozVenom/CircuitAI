@@ -669,7 +669,7 @@ struct SBarbAirResp {
 	bool defend = false;
 	int nextPlant = 0;
 	int onAt = -1000000;  // batch17o5d
-	float seen = 0.f, near = 0.f, close = 0.f;
+	float seen = 0.f, nearAir = 0.f, closeAir = 0.f;  // fixwin: near is a Windows macro
 	const char* sign = "none";
 };
 static std::map<int, SBarbAirResp> barbAirResp;
@@ -702,7 +702,7 @@ static void BarbAirTick(CCircuitAI* c)
 	}
 	CFactoryManager* fm = c->GetFactoryManager();
 	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
-	r.seen = r.near = r.close = 0.f;
+	r.seen = r.nearAir = r.closeAir = 0.f;
 	const char* sign = nullptr;
 	for (const auto& kv : c->GetMapManager()->GetHostileUnits()) {
 		const CEnemyUnit* e = kv.second;
@@ -725,10 +725,10 @@ static void BarbAirTick(CCircuitAI* c)
 		}
 		const float dist = e->GetPos().distance2D(base);
 		if (dist < 6000.f) {
-			r.near += d->GetCostM();
+			r.nearAir += d->GetCostM();
 		}
 		if (dist < 3000.f) {
-			r.close += d->GetCostM();
+			r.closeAir += d->GetCostM();
 		}
 		if (d->IsAttacker() && !d->IsRoleAA() && !d->IsRoleScout()) {
 			sign = d->IsRoleBomber() ? "bomber" : "gunship";
@@ -742,17 +742,17 @@ static void BarbAirTick(CCircuitAI* c)
 	const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
 	const bool recent = (frame - r.signAt < FRAMES_PER_SEC * 180);
 	const bool affordable = (em->GetMetalCur() >= 0.15f * em->GetMetalStore())
-			|| ((r.close > 0.f) && (em->GetAvgMetalIncome() >= 40.f));  // batch17o5d: starving -> AA towers, not a plant
+			|| ((r.closeAir > 0.f) && (em->GetAvgMetalIncome() >= 40.f));  // batch17o5d: starving -> AA towers, not a plant
 	const bool homeOk = !hs.rebuild && !((hs.threat > 150.f) && (hs.army < hs.threat));
 	const bool was = r.defend;
 	const bool fix = !BarbOffEM(c, "BARB_NO_AIRRESP_FIX");  // batch17o6
 	const char* mi = getenv("BARB_AIRRESP_MININC");
 	const bool incomeOk = !fix || (em->GetAvgMetalIncome() >= ((mi != nullptr) ? (float)atof(mi) : 25.f));  // collapsing: AA towers
-	r.defend = recent && affordable && incomeOk && (homeOk || (r.close > 0.f));  // bombers over the base: fighters ARE the defence
+	r.defend = recent && affordable && incomeOk && (homeOk || (r.closeAir > 0.f));  // bombers over the base: fighters ARE the defence
 	if (was && !r.defend && recent && homeOk && (frame - r.onAt < FRAMES_PER_SEC * 90)) {
 		r.defend = true;  // batch17o5d: hold at least 90s
 	}
-	if (fix && was && !r.defend && recent && incomeOk && (homeOk || (r.close > 0.f))) {
+	if (fix && was && !r.defend && recent && incomeOk && (homeOk || (r.closeAir > 0.f))) {
 		r.defend = true;  // batch17o6: a dry bank doesn't switch it off; it stays on while air was seen in the last 3 min
 	}
 	if (r.defend && !was) {
@@ -760,7 +760,7 @@ static void BarbAirTick(CCircuitAI* c)
 	}
 	if (r.defend != was) {
 		c->LOG("[AIR RESPONSE] ai=%d t=%d:%02d DEFEND %s sign=%s seen=%.0f near=%.0f close=%.0f income=%.0f metal=%.0f/%.0f home=%s",
-				c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, r.defend ? "ON" : "OFF", r.sign, r.seen, r.near, r.close,
+				c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, r.defend ? "ON" : "OFF", r.sign, r.seen, r.nearAir, r.closeAir,
 				em->GetAvgMetalIncome(), em->GetMetalCur(), em->GetMetalStore(), homeOk ? "ok" : "threat");
 	}
 	if (!r.defend || (frame < r.nextPlant)) {
@@ -956,12 +956,12 @@ float BarbAirSeenNow(CCircuitAI* c)
 	BarbAirTick(c);
 	return barbAirResp[c->GetSkirmishAIId()].seen;
 }
-void BarbAirWallInfo(CCircuitAI* c, float* near, float* close, float* signAge)  // used by the air wall
+void BarbAirWallInfo(CCircuitAI* c, float* nearOut, float* closeOut, float* signAge)  // used by the air wall
 {
 	BarbAirTick(c);
 	const SBarbAirResp& r = barbAirResp[c->GetSkirmishAIId()];
-	*near = r.near;
-	*close = r.close;
+	*nearOut = r.nearAir;
+	*closeOut = r.closeAir;
 	*signAge = (c->GetLastFrame() - r.signAt) / (float)FRAMES_PER_SEC;
 }
 
