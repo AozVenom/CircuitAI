@@ -48,6 +48,8 @@
 
 namespace circuit {
 float BarbAirReturn(CCircuitAI* c, int* n);  // CircuitAI.cpp batch17g [AIR THROTTLE]
+bool BarbAirDefend(CCircuitAI* c);  // EnemyManager.cpp batch17o5b [AIR RESPONSE]
+float BarbAirSeenNow(CCircuitAI* c);  // EnemyManager.cpp batch17o5b
 
 // [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
 static bool BarbOff(const CCircuitAI* c, const char* name)
@@ -1159,6 +1161,18 @@ CRecruitTask* CFactoryManager::UpdateBuildPower(CCircuitUnit* unit, bool isActiv
 		return nullptr;
 	}
 	CCircuitDef* buildDef = GetFacRoleDef(ROLE_TYPE(BUILDER), it->second);
+	if ((buildDef != nullptr) && buildDef->IsAbleToFly()) {  // batch17o5c: air constructors only in the air endgame, at most 2
+		int nAirCon = 0;
+		for (const auto& kv : circuit->GetTeamUnits()) {
+			const CCircuitDef* cd = kv.second->GetCircuitDef();
+			if (cd->IsAbleToFly() && cd->IsBuilder()) {
+				++nAirCon;
+			}
+		}
+		if (!circuit->GetEnemyManager()->IsAirEndgame() || (nAirCon >= 2)) {
+			return nullptr;
+		}
+	}
 
 	if ((buildDef != nullptr) && buildDef->IsAvailable(circuit->GetLastFrame())) {
 		const AIFloat3& pos = unit->GetPos(circuit->GetLastFrame());
@@ -1809,7 +1823,9 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 #ifdef FACTORY_CHOICE
 	circuit->LOG("---- FACTORY AI = %i | %s | %s | tier%i ----", circuit->GetSkirmishAIId(), builder->GetCircuitDef()->GetDef()->GetName(), unitTypeDbg.c_str(), tierDbg);
 #endif
-	if ((builder->GetCircuitDef()->GetMobileId() < 0) && circuit->GetEnemyManager()->IsAirEndgame()) {  // [AIR ENDGAME] air plant mix
+	const bool barbAirEnd = circuit->GetEnemyManager()->IsAirEndgame();  // batch17o5b
+	const bool barbDefOnly = !barbAirEnd && (builder->GetCircuitDef()->GetMobileId() < 0) && BarbAirDefend(circuit);
+	if ((builder->GetCircuitDef()->GetMobileId() < 0) && (barbAirEnd || barbDefOnly)) {  // [AIR ENDGAME] air plant mix (+ batch17o5b defend)
 		int nCon = 0, nFighter = 0, nBomber = 0, nScout = 0, nOther = 0;
 		for (const auto& kv : circuit->GetTeamUnits()) {
 			const CCircuitDef* cd = kv.second->GetCircuitDef();
@@ -1819,8 +1835,10 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 			if (cd->IsBuilder()) { ++nCon; } else if (cd->IsRoleScout()) { ++nScout; } else if (cd->IsRoleAA()) { ++nFighter; }
 			else if (cd->IsRoleBomber()) { ++nBomber; } else { ++nOther; }
 		}
-		const int fighterTarget = barbStrikeMix ? std::max(3, std::min(10, (int)(economyMgr->GetAvgMetalIncome() / 40.f)))  // batch16h
+		const int fighterTarget = barbDefOnly ? std::max(4, std::min(20, (int)(BarbAirSeenNow(circuit) / 150.f)))  // batch17o5b
+				: barbStrikeMix ? std::max(3, std::min(10, (int)(economyMgr->GetAvgMetalIncome() / 40.f)))  // batch16h
 				: std::max(6, std::min(40, (int)(economyMgr->GetAvgMetalIncome() / 10.f)));
+		const bool barbBank = (economyMgr->GetMetalCur() >= 0.5f * economyMgr->GetMetalStore());  // batch17o5b: bombers need a bank
 		std::vector<std::pair<CCircuitDef*, float>> picks;
 		float total = 0.f;
 		auto thrEnv = [](const char* k, float d) { const char* v = getenv(k); return (v != nullptr) ? (float)atof(v) : d; };  // batch17g [AIR THROTTLE]
@@ -1843,7 +1861,7 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 				continue;
 			}
 			float wgt;
-			if (bd->IsBuilder()) { wgt = (nCon < 4) ? 3.f : 0.f; }
+			if (bd->IsBuilder()) { wgt = (nCon < 2) ? 3.f : 0.f; }  // batch17o5c: was 4
 			else if (bd->IsRoleScout()) { wgt = (nScout < 2) ? 0.6f : 0.f; }
 			else if (barbStrikeMix) {  // batch16h [STRIKE MIX] gunships first, bombers next, a few fighters
 				if (bd->IsRoleAA()) { wgt = (nFighter < fighterTarget) ? 1.f : 0.1f; }
@@ -1855,6 +1873,16 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 			else { wgt = 0.3f; }
 			if (bd->IsRoleBomber()) {  // batch17g [AIR THROTTLE]
 				wgt *= airMul;
+				if (!barbBank) {
+					wgt *= 0.1f;  // batch17o5b
+				}
+			}
+			if (!barbBank && !bd->IsBuilder() && !bd->IsRoleScout() && !(bd->IsRoleAA() && (nFighter < fighterTarget))) {
+				wgt = 0.f;  // batch17o5c: no bank -> only fighters up to the target
+			}
+			if (barbDefOnly) {  // batch17o5b [AIR RESPONSE] defend: fighters, at most one scout, nothing else
+				wgt = bd->IsRoleAA() ? ((nFighter < fighterTarget) ? 3.f : 0.f)  // batch17o5c: was 0.3 past the target
+						: (bd->IsRoleScout() && !bd->IsBuilder()) ? ((nScout < 1) ? 0.4f : 0.f) : 0.f;
 			}
 			if (wgt > 0.f) {
 				picks.push_back(std::make_pair(bd, wgt));
@@ -1868,6 +1896,9 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 			circuit->LOG("[AIR MIX LOG] ai=%d min=%d aircons=%d fighters=%d (target %d) bombers=%d scouts=%d other=%d strike=%d",
 					circuit->GetSkirmishAIId(), frame / (FRAMES_PER_SEC * 60), nCon, nFighter, fighterTarget, nBomber, nScout, nOther,
 					barbStrikeMix ? 1 : 0);  // batch16h
+		}
+		if (total <= 0.f) {
+			return {-1};  // batch17o5c: nothing worth building -> the air plant waits instead of falling back to its list
 		}
 		if (total > 0.f) {
 			float dice = (float)rand() / RAND_MAX * total;

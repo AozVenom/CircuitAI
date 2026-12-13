@@ -8,6 +8,7 @@
 #include "task/builder/CombatTask.h"
 #include "module/MilitaryManager.h"
 #include "terrain/TerrainManager.h"
+#include "resource/MetalManager.h"  // batch17o5a [STUCK START]
 #include "unit/CircuitUnit.h"
 #include "CircuitAI.h"
 #include "util/Utils.h"
@@ -182,10 +183,15 @@ bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos)  // batch17o: used by RetreatT
 	}
 	return true;
 }
+int BarbEndgameLevelPub(CCircuitAI* c);  // batch17o5b
 static int BarbEndgameLevel(CCircuitAI* c)  // batch17o
 {
 	auto it = endgames.find(c->GetSkirmishAIId());
 	return (it == endgames.end()) ? 0 : it->second.level;
+}
+int BarbEndgameLevelPub(CCircuitAI* c)  // batch17o5b: for the air code
+{
+	return BarbEndgameLevel(c);
 }
 
 // [SAFE RADIUS] Starts tight (tighter for exposed spawns), widens with porc near base, game time and
@@ -305,20 +311,101 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				}
 			}), 1);
 		}
+		if (!BarbOffCT(circuit, "BARB_NO_STUCK_START") && (frame >= FRAMES_PER_SEC * 90) && !commIds.empty()) {  // batch17o5a [STUCK START]
+			struct SStuck {
+				int state = 0;  // 0 watching, 1 relocated, 2 done
+				int at = 0;
+			};
+			static std::map<int, SStuck> stucks;
+			SStuck& st = stucks[circuit->GetSkirmishAIId()];
+			if (st.state < 2) {
+				int statics = 0;
+				for (const auto& ukv : circuit->GetTeamUnits()) {
+					CCircuitDef* d = ukv.second->GetCircuitDef();
+					if ((d != nullptr) && !d->IsMobile() && ukv.second->IsFinished()) {
+						++statics;
+					}
+				}
+				CCircuitUnit* cu = circuit->GetTeamUnit(commIds.front());
+				if (statics > 0) {
+					if (st.state == 1) {
+						circuit->LOG("[STUCK START] ai=%d t=%d:%02d RECOVERED statics=%d", circuit->GetSkirmishAIId(),
+								frame / 1800, frame % 1800 / 30, statics);
+					}
+					st.state = 2;
+				} else if ((st.state == 0) && (cu != nullptr)) {
+					const AIFloat3 cpos = cu->GetPos(frame);
+					CTerrainManager* tm = circuit->GetTerrainManager();
+					terrain::SArea* area;
+					bool valid;
+					std::tie(area, valid) = tm->GetCurrentMapArea(cu->GetCircuitDef(), cpos);
+					int reach = 0, total = 0;
+					float bestD = std::numeric_limits<float>::max();
+					AIFloat3 bestP = -RgtVector;
+					for (const auto& spot : circuit->GetMetalManager()->GetSpots()) {
+						const float d = spot.position.distance2D(cpos);
+						if (d > 2500.f) continue;
+						++total;
+						if (valid && tm->CanMoveToPos(area, spot.position)) {
+							++reach;
+							if ((d > 150.f) && (d < bestD)) {
+								bestD = d;
+								bestP = spot.position;
+							}
+						}
+					}
+					IUnitTask* ct = cu->GetTask();
+					circuit->LOG("[STUCK START] ai=%d t=%d:%02d nothing built: comm=(%.0f,%.0f) task=%d areaValid=%d mexSpots<2500=%d reachable=%d %s",
+							circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, cpos.x, cpos.z,
+							(ct != nullptr) ? (int)ct->GetType() : -1, valid ? 1 : 0, total, reach,
+							geom::is_valid(bestP) ? "-> moving to nearest reachable spot" : "-> no reachable spot");
+					if (geom::is_valid(bestP)) {  // reuse the escape mechanism: retreat task to that spot for 45s
+						SCommEscape& ce = commEscapes[circuit->GetSkirmishAIId()];
+						ce.pos = bestP;
+						ce.until = frame + FRAMES_PER_SEC * 45;
+						ce.started = frame;
+						const int cid = commIds.front();
+						IUnitTask* oldTask = ct;
+						if ((ct != nullptr) && (ct->GetType() != IUnitTask::Type::RETREAT)) {
+							circuit->GetScheduler()->RunJobAfter(CScheduler::GameJob([circuit, cid, oldTask]() {
+								CCircuitUnit* unit = circuit->GetTeamUnit(cid);
+								if ((unit == nullptr) || (unit->GetTask() != oldTask)) {
+									return;
+								}
+								CBuilderManager* builderMgr = circuit->GetBuilderManager();
+								builderMgr->AssignTask(unit, builderMgr->EnqueueRetreat());
+							}), 1);
+						}
+						st.state = 1;
+						st.at = frame;
+					} else {
+						st.state = 2;
+					}
+				} else if ((st.state == 1) && (frame - st.at > FRAMES_PER_SEC * 120)) {
+					circuit->LOG("[STUCK START] ai=%d t=%d:%02d STILL STUCK after relocation", circuit->GetSkirmishAIId(),
+							frame / 1800, frame % 1800 / 30);
+					st.state = 2;
+				}
+			}
+		}
 		if (!BarbOffCT(circuit, "BARB_NO_COMM_ESCAPE")) {  // batch17o [COMM ESCAPE]
 			SCommEscape& ce = commEscapes[circuit->GetSkirmishAIId()];
 			const float R = BarbEnvF("BARB_ESCAPE_R", 1100.f);
-			float foe = 0.f, foeMax = 0.f, own = 0.f;
+			float foe = 0.f, foeMax = 0.f, own = 0.f, foeAir = 0.f;  // batch17o5a: foeAir = bombers/gunships
 			AIFloat3 foeC(0.f, 0.f, 0.f);
 			for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
 				const CEnemyUnit* e = ekv.second;
 				if (e->IsHidden() || !e->IsInRadarOrLOS()) continue;
 				const CCircuitDef* ed = e->GetCircuitDef();
-				if ((ed == nullptr) || !ed->IsMobile() || !ed->IsAttacker() || ed->IsAbleToFly()) continue;
+				if ((ed == nullptr) || !ed->IsMobile() || !ed->IsAttacker()
+					|| (ed->IsAbleToFly() && (ed->IsRoleAA() || ed->IsBuilder() || ed->IsRoleScout()))) continue;  // batch17o5a
 				const AIFloat3& ep = e->GetPos();
 				if (ep.SqDistance2D(basePos) > SQUARE(R)) continue;
 				const float ec = ed->IsRoleComm() ? std::min(e->GetCost(), 300.f) : std::max(e->GetCost(), 1.f);
 				foe += ec;
+				if (ed->IsAbleToFly()) {
+					foeAir += ec;  // batch17o5a
+				}
 				foeMax = std::max(foeMax, ec);
 				foeC.x += ep.x * ec;
 				foeC.z += ep.z * ec;
@@ -349,8 +436,8 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 			const float hpOld = ce.hp[ce.hpI];
 			ce.hp[ce.hpI] = commHp;
 			ce.hpI = (ce.hpI + 1) % 3;
-			const bool dropping = (hpOld - commHp >= BarbEnvF("BARB_ESCAPE_DROP", 0.1f));
-			const float hurtHp = BarbEnvF("BARB_ESCAPE_HP", 0.6f);
+			const bool dropping = (hpOld - commHp >= BarbEnvF("BARB_ESCAPE_DROP", 0.08f));  // batch17o5a: was 0.1
+			const float hurtHp = BarbEnvF("BARB_ESCAPE_HP", 0.75f);  // batch17o5a: was 0.6
 			const bool bigHit = (foe >= std::max(minPow, 1.5f * own + 300.f)) && ((foeMax >= 500.f) || (foe >= 2.f * minPow));
 			const bool hurtHit = (commHp < hurtHp) && ((foe >= std::max(300.f, 1.2f * own)) || dropping);  // batch17o4
 			const bool overrun = (frame > FRAMES_PER_SEC * 60 * 6) && (bigHit || hurtHit);
@@ -392,7 +479,8 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 					CCircuitDef* d = u->GetCircuitDef();
 					if ((d == nullptr) || !u->IsFinished() || d->IsRoleComm() || d->IsAbleToFly()) continue;
 					if ((++seen % 3) != 0) continue;  // sample: bounded CPU
-					consider(u->GetPos(frame), (d->IsMobile() && d->IsAttacker()) ? 0.5f : 0.f);
+					const bool vsAir = (foe > 0.f) && (foeAir > 0.5f * foe);  // batch17o5a: against bombers run to AA cover
+					consider(u->GetPos(frame), ((d->IsMobile() && d->IsAttacker()) ? 0.5f : 0.f) + ((vsAir && d->IsRoleAA()) ? 1.5f : 0.f));
 				}
 				const float ang0 = atan2f(from.z - foeC.z, from.x - foeC.x);
 				for (int k = 0; k < 8; ++k) {
@@ -404,9 +492,9 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				}
 				if (fresh || (frame - ce.lastLog > FRAMES_PER_SEC * 10)) {
 					ce.lastLog = frame;
-					circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d %s why=%s hp=%.2f foe=%.0f foeMax=%.0f own=%.0f to=(%.0f,%.0f) dist=%.0f",
+					circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d %s why=%s hp=%.2f foe=%.0f air=%.0f foeMax=%.0f own=%.0f to=(%.0f,%.0f) dist=%.0f",
 							circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, fresh ? "START" : "hold",
-							bigHit ? "big" : ((foe >= 1.f) ? "hurt" : "unseen"), commHp, foe, foeMax, own, ce.pos.x, ce.pos.z, geom::is_valid(ce.pos) ? ce.pos.distance2D(from) : -1.f);
+							bigHit ? "big" : ((foe >= 1.f) ? "hurt" : "unseen"), commHp, foe, foeAir, foeMax, own, ce.pos.x, ce.pos.z, geom::is_valid(ce.pos) ? ce.pos.distance2D(from) : -1.f);
 				}
 				if (geom::is_valid(ce.pos)) {
 					for (int cid : commIds) {
@@ -452,7 +540,7 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 			int level = 0;
 			// batch17o2: known=0 means we lost track, not that everyone died; and never ease off while losing
 			if ((minuteNow >= 20.f) && (eg.known >= 1) && (eg.maxKnown - eg.known >= 2) && (army >= foeArmy)) {
-				level = (eg.known <= 1) ? 2 : (eg.known <= 2) ? 1 : 0;
+				level = ((eg.known <= 1) && (army >= 1.5f * foeArmy)) ? 2 : (eg.known <= 2) ? 1 : 0;  // batch17o5a: lvl2 needs 1.5x
 			}
 			if ((minuteNow >= 25.f) && (army >= 3000.f) && (army >= 2.5f * foeArmy)) {
 				level = std::max(level, 1);

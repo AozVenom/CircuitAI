@@ -1852,9 +1852,18 @@ static void BarbCleanupTick(CCircuitAI* c, int frame)
 			}
 			bool lowValue = (t->GetType() == IUnitTask::Type::IDLE);
 			if (t->GetType() == IUnitTask::Type::BUILDER) {
-				const IBuilderTask::BuildType bt = static_cast<IBuilderTask*>(t)->GetBuildType();
+				IBuilderTask* btask = static_cast<IBuilderTask*>(t);
+				const IBuilderTask::BuildType bt = btask->GetBuildType();
 				lowValue = (bt == IBuilderTask::BuildType::PATROL) || (bt == IBuilderTask::BuildType::GUARD)
 						|| (bt == IBuilderTask::BuildType::WAIT);
+				// batch17o5a: metal near empty -> a job not started yet (nothing placed) is worth less than the wrecks
+				const bool metalLow = (em->GetMetalCur() < 0.1f * em->GetMetalStore());
+				if (!lowValue && metalLow && (btask->GetTarget() == nullptr) && (btask->GetPriority() <= IUnitTask::Priority::NORMAL)
+					&& (bt != IBuilderTask::BuildType::RECLAIM) && (bt != IBuilderTask::BuildType::REPAIR)
+					&& (bt != IBuilderTask::BuildType::RESURRECT))
+				{
+					lowValue = true;
+				}
 			}
 			if (!lowValue) {
 				continue;
@@ -1927,7 +1936,7 @@ static void BarbCleanupTick(CCircuitAI* c, int frame)
 		return;
 	}
 	const char* vmin = getenv("BARB_CLEANUP_MIN");
-	const float minField = (vmin != nullptr) ? (float)atof(vmin) : 800.f;
+	const float minField = (vmin != nullptr) ? (float)atof(vmin) : 300.f;  // batch17o5d: was 800
 	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
 	CThreatMap* threatMap = c->GetThreatMap();
 	CInfluenceMap* inflMap = c->GetInflMap();

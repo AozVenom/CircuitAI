@@ -105,33 +105,38 @@ static unsigned BarbWallHash(const void* task)
 	return (unsigned)(((size_t)task >> 4) * 2654435761u);
 }
 
+void BarbAirWallInfo(CCircuitAI* c, float* near, float* close, float* signAge);  // EnemyManager.cpp batch17o5b
+int BarbEndgameLevelPub(CCircuitAI* c);  // CombatTask.cpp batch17o5b
 static bool BarbAirWall(CCircuitAI* circuit, const void* task, CCircuitUnit* leader)  // batch17k: does this fighter group hold the wall now
 {
 	const char* wa = getenv("BARB_AIRWALL_AI");
 	if (((wa != nullptr) && (atoi(wa) != circuit->GetSkirmishAIId())) || (leader == nullptr) || !leader->GetCircuitDef()->IsAbleToFly()) {
 		return false;
 	}
-	if ((float)(BarbWallHash(task) % 100) >= BarbWallEnv("BARB_AIRWALL_SHARE", 0.6f) * 100.f) {
-		return false;
-	}
-	struct SWall { int frame = -100000; float air = 0.f; bool on = false; };
+	struct SWall { int frame = -100000; float air = 0.f; bool on = false; float share = 0.6f; int onAt = -100000; };
 	static std::map<int, SWall> wall;
 	SWall& w = wall[circuit->GetSkirmishAIId()];
 	const int frame = circuit->GetLastFrame();
 	if (frame - w.frame > FRAMES_PER_SEC * 5) {
 		w.frame = frame;
-		w.air = 0.f;
-		for (auto& kv : circuit->GetEnemyInfos()) {
-			CCircuitDef* ed = kv.second->GetCircuitDef();
-			if ((ed != nullptr) && ed->IsAbleToFly() && !ed->IsBuilder()) {
-				w.air += ed->GetCostM();
-			}
-		}
-		const bool on = (w.air >= BarbWallEnv("BARB_AIRWALL_MIN", 300.f));
-		if (on != w.on) {
+		// batch17o5b: enemy air near base (6000) or an air sign in the last 3 min; fewer fighters held when ahead
+		float close = 0.f, signAge = 1e9f;
+		BarbAirWallInfo(circuit, &w.air, &close, &signAge);
+		const bool on = (w.air >= BarbWallEnv("BARB_AIRWALL_MIN", 150.f)) || (signAge < BarbWallEnv("BARB_AIRWALL_STICKY", 180.f));
+		const int lvl = BarbEndgameLevelPub(circuit);
+		w.share = (close > 0.f) ? 0.6f : (lvl >= 2) ? 0.15f : (lvl == 1) ? 0.3f : 0.6f;
+		if ((on != w.on) && (on || (frame - w.onAt > FRAMES_PER_SEC * 60))) {  // batch17o5c: at least 60s on
 			w.on = on;
-			circuit->LOG("[AIR WALL] ai=%d t=%d:%02d %s enemyAir=%.0f", circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, on ? "ON" : "OFF", w.air);
+			if (on) {
+				w.onAt = frame;
+			}
+			circuit->LOG("[AIR WALL] ai=%d t=%d:%02d %s enemyAirNear=%.0f close=%.0f signAge=%.0f share=%.2f", circuit->GetSkirmishAIId(),
+					frame / 1800, frame % 1800 / 30, on ? "ON" : "OFF", w.air, close, (signAge > 1e8f) ? -1.f : signAge, w.share);
 		}
+	}
+	const float shareEnv = BarbWallEnv("BARB_AIRWALL_SHARE", -1.f);
+	if ((float)(BarbWallHash(task) % 100) >= ((shareEnv >= 0.f) ? shareEnv : w.share) * 100.f) {
+		return false;
 	}
 	return w.on;
 }

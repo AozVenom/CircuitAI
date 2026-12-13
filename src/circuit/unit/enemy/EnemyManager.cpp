@@ -660,6 +660,278 @@ static bool BarbIsT1(CCircuitAI* c, CFactoryManager* fm, const CCircuitDef* d)  
 }
 static std::map<int, SBarbAirEnd> barbAirEnd;
 
+// batch17o5b [AIR RESPONSE]
+int BarbEndgameLevelPub(CCircuitAI* c);  // CombatTask.cpp
+bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos);  // CombatTask.cpp
+struct SBarbAirResp {
+	int frame = -1000000;
+	int signAt = -1000000;
+	bool defend = false;
+	int nextPlant = 0;
+	int onAt = -1000000;  // batch17o5d
+	float seen = 0.f, near = 0.f, close = 0.f;
+	const char* sign = "none";
+};
+static std::map<int, SBarbAirResp> barbAirResp;
+static void BarbAirTick(CCircuitAI* c)
+{
+	SBarbAirResp& r = barbAirResp[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	if (frame - r.frame < FRAMES_PER_SEC * 5) {
+		return;
+	}
+	r.frame = frame;
+	if (BarbOffEM(c, "BARB_NO_AIR_RESPONSE")) {
+		r.defend = false;
+		return;
+	}
+	CFactoryManager* fm = c->GetFactoryManager();
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	r.seen = r.near = r.close = 0.f;
+	const char* sign = nullptr;
+	for (const auto& kv : c->GetMapManager()->GetHostileUnits()) {
+		const CEnemyUnit* e = kv.second;
+		CCircuitDef* d = e->GetCircuitDef();
+		if ((d == nullptr) || e->IsDead()) {
+			continue;
+		}
+		if (!d->IsMobile()) {
+			if ((d->GetMobileId() < 0) && (fm->GetFactoryDef(d) != nullptr)) {
+				sign = "airplant";  // remembered enemy air factory
+			}
+			continue;
+		}
+		if (!d->IsAbleToFly() || d->IsBuilder()) {
+			continue;
+		}
+		r.seen += d->GetCostM();
+		if (!e->IsInRadarOrLOS()) {
+			continue;
+		}
+		const float dist = e->GetPos().distance2D(base);
+		if (dist < 6000.f) {
+			r.near += d->GetCostM();
+		}
+		if (dist < 3000.f) {
+			r.close += d->GetCostM();
+		}
+		if (d->IsAttacker() && !d->IsRoleAA() && !d->IsRoleScout()) {
+			sign = d->IsRoleBomber() ? "bomber" : "gunship";
+		}
+	}
+	if (sign != nullptr) {
+		r.signAt = frame;
+		r.sign = sign;
+	}
+	CEconomyManager* em = c->GetEconomyManager();
+	const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
+	const bool recent = (frame - r.signAt < FRAMES_PER_SEC * 180);
+	const bool affordable = (em->GetMetalCur() >= 0.15f * em->GetMetalStore())
+			|| ((r.close > 0.f) && (em->GetAvgMetalIncome() >= 40.f));  // batch17o5d: starving -> AA towers, not a plant
+	const bool homeOk = !hs.rebuild && !((hs.threat > 150.f) && (hs.army < hs.threat));
+	const bool was = r.defend;
+	r.defend = recent && affordable && (homeOk || (r.close > 0.f));  // bombers over the base: fighters ARE the defence
+	if (was && !r.defend && recent && homeOk && (frame - r.onAt < FRAMES_PER_SEC * 90)) {
+		r.defend = true;  // batch17o5d: hold at least 90s
+	}
+	if (r.defend && !was) {
+		r.onAt = frame;
+	}
+	if (r.defend != was) {
+		c->LOG("[AIR RESPONSE] ai=%d t=%d:%02d DEFEND %s sign=%s seen=%.0f near=%.0f close=%.0f income=%.0f metal=%.0f/%.0f home=%s",
+				c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, r.defend ? "ON" : "OFF", r.sign, r.seen, r.near, r.close,
+				em->GetAvgMetalIncome(), em->GetMetalCur(), em->GetMetalStore(), homeOk ? "ok" : "threat");
+	}
+	if (!r.defend || (frame < r.nextPlant)) {
+		return;
+	}
+	int airFacs = 0;
+	std::set<CCircuitDef*> builders;
+	for (const auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* cd = kv.second->GetCircuitDef();
+		if (cd->IsMobile()) {
+			if (cd->IsBuilder()) {
+				builders.insert(cd);
+			}
+		} else if ((cd->GetMobileId() < 0) && (fm->GetFactoryDef(cd) != nullptr)) {
+			++airFacs;  // finished or still being built
+		}
+	}
+	if (airFacs > 0) {
+		return;
+	}
+	for (IBuilderTask* t : c->GetBuilderManager()->GetTasks(IBuilderTask::BuildType::FACTORY)) {
+		CCircuitDef* bd = t->GetBuildDef();
+		if ((bd != nullptr) && (bd->GetMobileId() < 0)) {
+			return;  // batch17o5d: an air plant is already queued
+		}
+	}
+	r.nextPlant = frame + FRAMES_PER_SEC * 120;
+	CCircuitDef* plant = nullptr;  // cheapest land air plant one of our builders can make
+	for (CCircuitDef& d : c->GetCircuitDefs()) {
+		if (d.IsMobile() || (d.GetMobileId() >= 0) || !d.IsAvailable(frame) || (fm->GetFactoryDef(&d) == nullptr)
+			|| (d.GetDef()->GetMinWaterDepth() > 0.f) || ((plant != nullptr) && (d.GetCostM() >= plant->GetCostM())))
+		{
+			continue;
+		}
+		for (CCircuitDef* b : builders) {
+			if (b->CanBuild(&d)) {
+				plant = &d;
+				break;
+			}
+		}
+	}
+	if (plant == nullptr) {
+		return;
+	}
+	CCircuitDef* repr = fm->GetRepresenter(plant);
+	c->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::HIGH, plant, base, (repr != nullptr) ? repr : plant));
+	const std::string pn(plant->GetDef()->GetName());
+	c->LOG("[AIR RESPONSE] ai=%d t=%d:%02d PLANT %s ordered (sign=%s seen=%.0f)", c->GetSkirmishAIId(), frame / 1800,
+			frame % 1800 / 30, pn.c_str(), r.sign, r.seen);
+}
+// batch17u [NUKE] [SHIELD]
+static bool BarbNameIn(const CCircuitDef* d, std::initializer_list<const char*> names)
+{
+	const char* n = d->GetDef()->GetName();
+	for (const char* s : names) {
+		if (strcmp(n, s) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+static void BarbNukeTick(CCircuitAI* c)
+{
+	struct SNuke { int frame = -1000000; int lastLog = -1000000; };
+	static std::map<int, SNuke> nukes;
+	SNuke& nk = nukes[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	if ((frame - nk.frame < FRAMES_PER_SEC * 10) || (frame < FRAMES_PER_SEC * 60 * 12) || BarbOffEM(c, "BARB_NO_NUKE_PKG")) {
+		return;
+	}
+	nk.frame = frame;
+	static const std::initializer_list<const char*> SILO = {"armsilo", "corsilo"};
+	static const std::initializer_list<const char*> AMD = {"armamd", "corfmd"};
+	static const std::initializer_list<const char*> SHIELD = {"armgate", "corgate"};
+	static const std::initializer_list<const char*> LRPC = {"armbrtha", "corint", "armvulc", "corbuzz"};
+	int enemySilo = 0, enemyLrpc = 0;
+	for (const auto& kv : c->GetMapManager()->GetHostileUnits()) {
+		const CEnemyUnit* e = kv.second;
+		const CCircuitDef* d = e->GetCircuitDef();
+		if ((d == nullptr) || e->IsDead() || d->IsMobile()) {
+			continue;
+		}
+		if (BarbNameIn(d, SILO)) {
+			++enemySilo;
+		} else if (BarbNameIn(d, LRPC)) {
+			++enemyLrpc;
+		}
+	}
+	int ownSilo = 0, ownAmd = 0, ownShield = 0, nanos = 0;
+	AIFloat3 nanoC(0.f, 0.f, 0.f);
+	for (const auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if ((d == nullptr) || d->IsMobile()) {
+			continue;
+		}
+		if (BarbNameIn(d, SILO)) { ++ownSilo; }
+		else if (BarbNameIn(d, AMD)) { ++ownAmd; }
+		else if (BarbNameIn(d, SHIELD)) { ++ownShield; }
+		else if (d->IsBuilder() && (c->GetFactoryManager()->GetFactoryDef(d) == nullptr)) {  // nano turret
+			const AIFloat3 p = kv.second->GetPos(frame);
+			nanoC.x += p.x;
+			nanoC.z += p.z;
+			++nanos;
+		}
+	}
+	CBuilderManager* bm = c->GetBuilderManager();
+	auto queued = [bm](std::initializer_list<const char*> names) {
+		for (auto type : {IBuilderTask::BuildType::BIG_GUN, IBuilderTask::BuildType::DEFENCE}) {
+			for (IBuilderTask* t : bm->GetTasks(type)) {
+				if ((t->GetBuildDef() != nullptr) && BarbNameIn(t->GetBuildDef(), names)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	auto pickDef = [c, frame](std::initializer_list<const char*> names) -> CCircuitDef* {
+		for (const char* n : names) {
+			CCircuitDef* d = c->GetCircuitDef(n);
+			if ((d != nullptr) && d->IsAvailable(frame)) {
+				for (const auto& kv : c->GetTeamUnits()) {  // one of our builders must be able to make it
+					CCircuitDef* b = kv.second->GetCircuitDef();
+					if (b->IsMobile() && b->IsBuilder() && b->CanBuild(d)) {
+						return d;
+					}
+				}
+			}
+		}
+		return nullptr;
+	};
+	CEconomyManager* em = c->GetEconomyManager();
+	const float income = em->GetAvgMetalIncome();
+	const float eIncome = em->GetAvgEnergyIncome();
+	const float minute = frame / (FRAMES_PER_SEC * 60.f);
+	const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
+	const bool homeOk = !hs.rebuild && !((hs.threat > 150.f) && (hs.army < hs.threat));
+	const bool money = (em->GetMetalCur() >= 0.2f * em->GetMetalStore()) || (income >= 80.f);
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	const AIFloat3 core = (nanos > 0) ? AIFloat3(nanoC.x / nanos, base.y, nanoC.z / nanos) : base;
+	const int lvl = BarbEndgameLevelPub(c);
+	const int wantAmd = (enemySilo >= 2) ? 2 : (enemySilo == 1) ? 1 : ((minute >= 35.f) && (income >= 120.f)) ? 1 : 0;
+	const int wantSilo = ((lvl >= 1) && (minute >= 30.f) && (income >= 150.f) && (eIncome >= 3000.f) && (ownAmd >= 1))
+			? ((income >= 300.f) ? 2 : 1) : 0;
+	const int wantShield = (enemyLrpc > 0) ? ((income >= 200.f) ? 2 : 1) : 0;
+	const char* what = nullptr;
+	CCircuitDef* def = nullptr;
+	IBuilderTask::BuildType type = IBuilderTask::BuildType::DEFENCE;
+	AIFloat3 pos = core;
+	if (!(homeOk || (enemySilo > 0)) || !money) {
+		// home first; an enemy silo still gets its anti-nuke while under pressure
+	} else if ((ownAmd < wantAmd) && !queued(AMD) && ((def = pickDef(AMD)) != nullptr)) {
+		what = "ANTINUKE";
+	} else if ((ownShield < wantShield) && !queued(SHIELD) && ((def = pickDef(SHIELD)) != nullptr)) {
+		what = "SHIELD";
+	} else if ((ownSilo < wantSilo) && !queued(SILO) && ((def = pickDef(SILO)) != nullptr)) {
+		what = "SILO";
+		type = IBuilderTask::BuildType::BIG_GUN;
+		pos = base;
+	}
+	if (what != nullptr) {
+		bm->Enqueue(TaskB::Common(type, IBuilderTask::Priority::HIGH, def, pos, SQUARE_SIZE * 16));
+		const std::string dn(def->GetDef()->GetName());
+		c->LOG("[NUKE PKG] ai=%d t=%d:%02d %s %s ordered (enemySilo=%d enemyLRPC=%d own silo=%d amd=%d shield=%d lvl=%d income=%.0f e=%.0f)",
+				c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, what, dn.c_str(), enemySilo, enemyLrpc, ownSilo, ownAmd,
+				ownShield, lvl, income, eIncome);
+	} else if (frame - nk.lastLog >= FRAMES_PER_SEC * 300) {
+		nk.lastLog = frame;
+		c->LOG("[NUKE PKG] ai=%d t=%d:%02d status enemySilo=%d enemyLRPC=%d own silo=%d amd=%d shield=%d want %d/%d/%d lvl=%d income=%.0f e=%.0f home=%s",
+				c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, enemySilo, enemyLrpc, ownSilo, ownAmd, ownShield,
+				wantSilo, wantAmd, wantShield, lvl, income, eIncome, homeOk ? "ok" : "threat");
+	}
+}
+
+bool BarbAirDefend(CCircuitAI* c)  // used by FactoryManager (fighter mix)
+{
+	BarbAirTick(c);
+	return barbAirResp[c->GetSkirmishAIId()].defend;
+}
+float BarbAirSeenNow(CCircuitAI* c)
+{
+	BarbAirTick(c);
+	return barbAirResp[c->GetSkirmishAIId()].seen;
+}
+void BarbAirWallInfo(CCircuitAI* c, float* near, float* close, float* signAge)  // used by the air wall
+{
+	BarbAirTick(c);
+	const SBarbAirResp& r = barbAirResp[c->GetSkirmishAIId()];
+	*near = r.near;
+	*close = r.close;
+	*signAge = (c->GetLastFrame() - r.signAt) / (float)FRAMES_PER_SEC;
+}
+
 // [AIR ENDGAME] Rich AI, T2, safe home, nearest known enemy far away: the game is in its final phase -> air.
 bool CEnemyManager::IsAirEndgame() const
 {
@@ -671,9 +943,14 @@ bool CEnemyManager::IsAirEndgame() const
 	s.frame = frame;
 	const bool v2 = !BarbOffEM(circuit, "BARB_NO_AIREND_V2");  // batch16 [AIR END v2]
 	const bool barbForce = v2 && BarbOffEM(circuit, "BARB_FORCE_AIREND");  // batch16m test bench: forced on
-	const int barbMin = barbForce ? ((getenv("BARB_AIREND_MIN") != nullptr) ? atoi(getenv("BARB_AIREND_MIN")) : 15) : (v2 ? 25 : 30);
+	BarbAirTick(circuit);  // batch17o5b [AIR RESPONSE] defend mode + plant, independent of the endgame
+	BarbNukeTick(circuit);  // batch17u [NUKE PKG] anti-nuke / shield / silo
+	const char* barbAirAIv = getenv("BARB_AIR_AI");  // batch17o5b test switch: this AI counts as ahead
+	const bool barbAirAI = (barbAirAIv != nullptr) && (atoi(barbAirAIv) == circuit->GetSkirmishAIId());
+	const bool barbAhead = v2 && !BarbOffEM(circuit, "BARB_NO_AIR_AHEAD") && ((BarbEndgameLevelPub(circuit) >= 1) || barbAirAI);
+	const int barbMin = (barbForce || barbAirAI) ? ((getenv("BARB_AIREND_MIN") != nullptr) ? atoi(getenv("BARB_AIREND_MIN")) : 15) : (v2 ? 25 : 30);
 	if ((frame < FRAMES_PER_SEC * 60 * barbMin) || BarbOffEM(circuit, "BARB_NO_AIR_ENDGAME")
-		|| (!barbForce && !BarbOffEM(circuit, "BARB_AIR_ENDGAME")))  // batch16s: off unless BARB_AIR_ENDGAME is set
+		|| (!barbForce && !barbAhead && !BarbOffEM(circuit, "BARB_AIR_ENDGAME")))  // batch16s off by default; batch17o5b: on when ahead
 	{
 		s.on = s.pause = false;
 		return false;
@@ -722,7 +999,10 @@ bool CEnemyManager::IsAirEndgame() const
 			s.on = hs.rebuild ? false : ((frame - s.sinceFrame < FRAMES_PER_SEC * 180)  // batch16c: at least 3 min once on
 				|| (hasT2 && (income >= 80.f) && !((lost3 > 2.f * kill3) && (lost3 > 300.f))));
 		}
-		s.on = s.on || barbForce;  // batch16m
+		s.on = s.on || barbForce || (barbAirAI && !threat);  // batch16m; batch17o5b test switch
+		if (!barbForce && (threat || BarbCommEscape(circuit, nullptr))) {  // batch17o5b: home first, at once
+			s.on = false;
+		}
 		s.hold = s.on && (threat || (leakAgo < 20.f));
 		CEconomyManager* barbEm = circuit->GetEconomyManager();  // batch16b: rich bank -> more T2 air plants (up to 3)
 		const bool barbRich = (t2Air < 3) && (barbEm->GetMetalCur() > 0.6f * barbEm->GetMetalStore());
@@ -835,7 +1115,7 @@ bool CEnemyManager::IsAirEndgame() const
 	} else {
 		s.on = hasT2 && (income >= 100.f) && !hs.rebuild && (hs.threat < hs.army + 150.f) && (nearest > 0.20f * diag);
 	}
-	s.pause = s.on && (t2Air > 0) && !s.hold  // batch16e: ground waits only once a T2 air plant is up
+	s.pause = s.on && (t2Air > 0) && !s.hold && (getenv("BARB_AIREND_PAUSE") != nullptr)  // batch17o5b: no ground pause unless asked
 			&& (getenv("BARB_ESCORT_TEST") == nullptr);  // batch17b: air as an add-on in the escort test
 	const int min = frame / (FRAMES_PER_SEC * 60);
 	if ((s.on != was) || (s.on && (min % 4 == 0) && (min != s.logMin))) {

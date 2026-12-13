@@ -10,6 +10,13 @@
 #include "map/InfluenceMap.h"
 #include "module/MilitaryManager.h"
 #include "unit/enemy/EnemyUnit.h"
+#include "map/MapManager.h"  // batch17u
+#include "Log.h"  // batch17u
+#include <string>  // batch17u
+#include <map>  // batch17u2
+#include <vector>  // batch17u2
+#include <algorithm>  // batch17u2
+#include <cstdlib>  // batch17u2
 #include "unit/CircuitUnit.h"
 #include "CircuitAI.h"
 #include "util/Utils.h"
@@ -22,6 +29,11 @@
 #include <format>
 
 namespace circuit {
+
+// batch17u2 [NUKE TARGET] spots each AI nuked recently: (position, frame)
+static std::map<int, std::vector<std::pair<springai::AIFloat3, int>>> barbNukeSpots;
+static std::map<int, std::vector<std::pair<springai::AIFloat3, int>>> barbNukeCovered;  // batch17u4 strikes into cover
+static std::map<int, bool> barbNukeLastCovered;  // batch17u4: silo unit id -> its current target is under cover
 
 using namespace springai;
 
@@ -128,14 +140,87 @@ void CSuperTask::Update()
 	};
 
 	const std::vector<CEnemyManager::SEnemyGroup>& groups = circuit->GetEnemyManager()->GetEnemyGroups();
+	// batch17u [NUKE TARGET]: nukes skip targets inside known enemy anti-nuke cover; a commander makes a group worth 3x
+	const std::string barbName(cdef->GetDef()->GetName());
+	const bool barbNuke = (barbName == "armsilo") || (barbName == "corsilo");
+	std::vector<std::pair<AIFloat3, float>> barbCover;
+	if (barbNuke) {
+		for (const auto& kv : circuit->GetMapManager()->GetHostileUnits()) {
+			const CCircuitDef* ed = kv.second->GetCircuitDef();
+			if ((ed == nullptr) || kv.second->IsDead()) {
+				continue;
+			}
+			const std::string en(ed->GetDef()->GetName());
+			const float r = ((en == "armamd") || (en == "corfmd")) ? 2000.f : (en == "cormabm") ? 1750.f : (en == "armscab") ? 1400.f : 0.f;
+			if (r > 0.f) {
+				barbCover.push_back({kv.second->GetPos(), r + 100.f});
+			}
+		}
+	}
+	auto barbCovered = [&barbCover](const AIFloat3& p) {
+		for (const auto& cv : barbCover) {
+			if (p.SqDistance2D(cv.first) < SQUARE(cv.second)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const char* barbMinV = getenv("BARB_NUKE_MIN");  // batch17u2
+	const int barbStock = barbNuke ? unit->GetUnit()->GetStockpile() : 0;  // batch17u4: a filling silo lowers the bar
+	const float barbMin = ((barbMinV != nullptr) ? (float)atof(barbMinV) : 3000.f)
+			* ((barbStock >= 5) ? (1.f / 3.f) : (barbStock >= 3) ? (2.f / 3.f) : 1.f);
+	std::vector<std::pair<AIFloat3, int>>& barbCovHits = barbNukeCovered[circuit->GetSkirmishAIId()];
+	barbCovHits.erase(std::remove_if(barbCovHits.begin(), barbCovHits.end(),
+			[frame](const std::pair<AIFloat3, int>& s) { return frame - s.second > FRAMES_PER_SEC * 300; }), barbCovHits.end());
+	auto barbCovOk = [barbStock, barbMin, &barbCovHits](const CEnemyManager::SEnemyGroup& g) {
+		if ((barbStock < 5) || (g.roleCosts[ROLE_TYPE(STATIC)] < barbMin)) {
+			return false;  // only a full-ish silo, and only at confirmed buildings
+		}
+		int n = 0;
+		for (const auto& h : barbCovHits) {
+			n += (g.pos.SqDistance2D(h.first) < SQUARE(2500.f)) ? 1 : 0;
+		}
+		return n < 2;
+	};
+	std::vector<std::pair<AIFloat3, int>>& barbSpots = barbNukeSpots[circuit->GetSkirmishAIId()];
+	barbSpots.erase(std::remove_if(barbSpots.begin(), barbSpots.end(),
+			[frame](const std::pair<AIFloat3, int>& s) { return frame - s.second > FRAMES_PER_SEC * 240; }), barbSpots.end());
+	auto barbWorth = [barbNuke, barbMin, &barbSpots, circuit](const CEnemyManager::SEnemyGroup& g) {
+		if (!barbNuke) {
+			return g.cost;
+		}
+		for (const auto& s : barbSpots) {
+			if (g.pos.SqDistance2D(s.first) < SQUARE(800.f)) {
+				return 0.f;  // nuked here lately
+			}
+		}
+		float known = 0.f;
+		for (const ICoreUnit::Id eId : g.units) {
+			CEnemyInfo* enemy = circuit->GetEnemyInfo(eId);
+			if ((enemy == nullptr) || (enemy->GetCircuitDef() == nullptr)) {
+				continue;
+			}
+			const CCircuitDef* ed = enemy->GetCircuitDef();
+			if (ed->IsMobile() && !enemy->IsInRadarOrLOS()) {
+				continue;  // batch17u4: stale position of something that moves
+			}
+			const float w = ed->IsRoleComm() ? (enemy->IsInLOS() ? 2.f : 0.f) : (!ed->IsMobile() ? 1.5f : 0.5f);
+			known += enemy->GetCost() * w;
+		}
+		if (known < barbMin) {
+			return 0.f;  // radar blips / cheap stuff: not worth a 1000-metal, 125k-energy missile
+		}
+		return known;
+	};
 	if (cdef->IsHoldFire() || (State::ROAM == state)) {
 		for (unsigned i = 0; i < groups.size(); ++i) {
 			const CEnemyManager::SEnemyGroup& group = groups[i];
-			if ((cost >= group.cost) || (position.SqDistance2D(group.pos) >= maxSqRange)) {
-				continue;
+			if ((cost >= barbWorth(group)) || (position.SqDistance2D(group.pos) >= maxSqRange)
+				|| (barbNuke && barbCovered(group.pos) && !barbCovOk(group))) {  // batch17u4
+				continue;  // batch17u
 			}
 			if (isTargetValid(group)) {
-				cost = group.cost;
+				cost = barbWorth(group);
 				groupIdx = i;
 			}
 		}
@@ -149,11 +234,11 @@ void CSuperTask::Update()
 			}
 			const AIFloat3& newVec = (group.pos - position).Normalize2D();
 			const float angleMod = M_PI / (2.f * (std::acos(targetVec.dot2D(newVec)) + 1e-2f));
-			if (cost >= group.cost * angleMod) {
-				continue;
+			if ((cost >= barbWorth(group) * angleMod) || (barbNuke && barbCovered(group.pos) && !barbCovOk(group))) {  // batch17u4
+				continue;  // batch17u
 			}
 			if (isTargetValid(group)) {
-				cost = group.cost;
+				cost = barbWorth(group);
 				groupIdx = i;
 			}
 		}
@@ -171,7 +256,32 @@ void CSuperTask::Update()
 
 	const AIFloat3& grPos = groups[groupIdx].pos;
 	CEnemyInfo* bestTarget = nullptr;
-	if (cdef->IsAttrStock()) {
+	if (cdef->IsAttrStock() && barbNuke) {  // batch17u3 [NUKE AIM] most valuable identified unit of the group
+		barbNukeLastCovered[unit->GetId()] = barbCovered(grPos);  // batch17u4
+		float best = 0.f;
+		for (const ICoreUnit::Id eId : groups[groupIdx].units) {
+			CEnemyInfo* enemy = circuit->GetEnemyInfo(eId);
+			if ((enemy == nullptr) || (enemy->GetCircuitDef() == nullptr) || (position.SqDistance2D(enemy->GetPos()) >= maxSqRange)) {
+				continue;
+			}
+			const CCircuitDef* ed = enemy->GetCircuitDef();
+			if ((ed->IsMobile() && !enemy->IsInRadarOrLOS()) || (ed->IsRoleComm() && !enemy->IsInLOS())) {
+				continue;  // batch17u4: no stale aim points
+			}
+			bool recent = false;  // batch17u4: cooldown on the aim point itself
+			for (const auto& sp : barbSpots) {
+				recent = recent || (enemy->GetPos().SqDistance2D(sp.first) < SQUARE(800.f));
+			}
+			if (recent) {
+				continue;
+			}
+			const float v = enemy->GetCost() * (ed->IsRoleComm() ? 2.f : !ed->IsMobile() ? 1.5f : 0.5f);
+			if (v > best) {
+				best = v;
+				bestTarget = enemy;
+			}
+		}
+	} else if (cdef->IsAttrStock()) {
 		float minSqDist = std::numeric_limits<float>::max();
 		for (const ICoreUnit::Id eId : groups[groupIdx].units) {
 			CEnemyInfo* enemy = circuit->GetEnemyInfo(eId);
@@ -233,6 +343,20 @@ void CSuperTask::ExecuteAttack(CCircuitUnit* unit)
 	const int frame = circuit->GetLastFrame();
 
 	bool isFiring = !unit->GetCircuitDef()->IsAttrStock() || (unit->GetUnit()->GetStockpile() > 0);
+	{
+		const std::string un(unit->GetCircuitDef()->GetDef()->GetName());
+		if (isFiring && ((un == "armsilo") || (un == "corsilo"))) {  // batch17u [NUKE TARGET] log each launch
+			barbNukeSpots[circuit->GetSkirmishAIId()].push_back({targetPos, frame});  // batch17u2
+			const bool cov = barbNukeLastCovered[unit->GetId()];  // batch17u4
+			if (cov) {
+				barbNukeCovered[circuit->GetSkirmishAIId()].push_back({targetPos, frame});
+			}
+			circuit->LOG("[NUKE] ai=%d t=%d:%02d FIRE %s at (%.0f,%.0f) target=%s stock=%d", circuit->GetSkirmishAIId(), frame / 1800,
+					frame % 1800 / 30, cov ? "covered" : "uncovered", targetPos.x, targetPos.z,
+					(GetTarget() != nullptr) && (GetTarget()->GetCircuitDef() != nullptr) ? GetTarget()->GetCircuitDef()->GetDef()->GetName() : "ground",
+					unit->GetUnit()->GetStockpile());
+		}
+	}
 	std::string cmd = isFiring ? "ai_super_fire:" : "ai_super_intention:";
 	cmd += std::format("{}/{}/{}", unit->GetId(), int(targetPos.x), int(targetPos.z));
 	circuit->GetLua()->CallRules(cmd.c_str(), cmd.size());
