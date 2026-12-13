@@ -1995,6 +1995,310 @@ static void BarbCleanupTick(CCircuitAI* c, int frame)
 			(int)fl.size(), workers);
 }
 
+// batch17z [SCENARIO] [POS] test harness - REMOVE BEFORE UPSTREAM
+static const char* BarbScenPreset(const std::string& fac, const std::string& name)
+{
+	static const std::map<std::string, const char*> presets = {
+		{"arm:t1", "armmex*10 armwin*16 armsolar*4 armlab armvp armnanotc*4 armmakr*4 armestor "
+				"@def armllt*4 armhlt armrl*2 armrad @army armpw*10 armham*6 armrock*4 armwar*4 armfido*2 armmark armaser armck*2"},
+		{"arm:t2", "armmex*12 armfus*2 armadvsol*4 armlab armalab armnanotc*8 armmmkr*4 armestor armmstor "
+				"@def armllt*4 armhlt*3 armrl*2 armcir*2 armarad armguard "
+				"@army armzeus*6 armham*8 armmav*6 armfido*4 armfboy*2 armsnipe*2 armmark armaser*2 armack*2"},
+		{"arm:fort", "armmex*8 armwin*16 armlab @def armllt*8 armhlt*3 armguard armrad armrl*2"},
+		{"arm:army", "@army armpw*12 armham*6 armrock*4 armfido*3 armmark armaser"},
+		{"arm:fatboy", "@army armfboy*2 armzeus*4 armmav*4 armaser armmark armack"},
+		{"cor:t1", "cormex*10 corwin*16 corsolar*4 corlab corvp cornanotc*4 cormakr*4 corestor "
+				"@def corllt*4 corhllt corrl*2 corrad @army corak*10 corthud*8 corstorm*4 corwolv*2 corvoyr corspec corck*2"},
+		{"cor:t2", "cormex*12 corfus*2 coradvsol*4 corlab coralab cornanotc*8 cormmkr*4 corestor cormstor "
+				"@def corllt*4 corhllt*3 corrl*2 cormadsam*2 corarad corpun "
+				"@army corcan*6 corthud*8 corpyro*6 cormort*4 corsumo*2 corvoyr corspec*2 corack*2"},
+		{"cor:fort", "cormex*8 corwin*16 corlab @def corllt*8 corhllt*3 corpun corrad corrl*2"},
+		{"cor:army", "@army corak*12 corthud*6 corstorm*4 corwolv*3 corvoyr corspec"},
+		{"cor:fatboy", "@army corsumo*2 corcan*4 corpyro*4 corspec corvoyr corack"},
+	};
+	auto it = presets.find(fac + ":" + name);
+	return (it != presets.end()) ? it->second : nullptr;
+}
+
+static std::string BarbEnvAI(const char* key, int ai)
+{
+	const std::string k = std::string(key) + "_AI" + std::to_string(ai);
+	const char* v = getenv(k.c_str());
+	if (v == nullptr) {
+		v = getenv(key);
+	}
+	return (v != nullptr) ? std::string(v) : std::string();
+}
+
+static bool BarbPosLogOn(int ai)
+{
+	const char* v = getenv("BARB_POSLOG");
+	if ((v == nullptr) || (strcmp(v, "0") == 0)) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	return (std::string(",") + v + ",").find(",ai" + std::to_string(ai) + ",") != std::string::npos;
+}
+
+static std::map<int, std::vector<int>> barbScenIds;  // ai -> spawned unit ids
+
+static void BarbScenarioSpawn(CCircuitAI* c, int frame, const std::string& spec)
+{
+	const int ai = c->GetSkirmishAIId();
+	std::string fac = "arm";
+	for (auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* d = kv.second->GetCircuitDef();
+		if (d->IsRoleComm()) {
+			fac = std::string(d->GetDef()->GetName()).substr(0, 3);
+			break;
+		}
+	}
+	std::string full;
+	if ((spec.find('*') == std::string::npos) && (spec.find('@') == std::string::npos) && (spec.find(' ') == std::string::npos)) {
+		size_t s = 0;
+		while (s <= spec.size()) {
+			size_t e = spec.find('+', s);
+			if (e == std::string::npos) {
+				e = spec.size();
+			}
+			const std::string name = spec.substr(s, e - s);
+			const char* p = BarbScenPreset(fac, name);
+			if (p == nullptr) {
+				c->LOG("[SCENARIO] ai=%d unknown preset '%s' for faction %s", ai, name.c_str(), fac.c_str());
+			} else {
+				full += std::string(p) + " @eco ";
+			}
+			s = e + 1;
+		}
+	} else {
+		full = spec;
+	}
+	Cheats* ch = c->GetCheats();
+	ch->SetEnabled(true);
+	if (ch->IsOnlyPassive()) {
+		c->LOG("[SCENARIO] ai=%d cannot spawn: the engine only allows passive cheats (more than one player in the game)", ai);
+		if (!c->IsCheating()) {
+			ch->SetEnabled(false);
+		}
+		return;
+	}
+	const AIFloat3 base = c->GetSetupManager()->GetBasePos();
+	AIFloat3 dir = CTerrainManager::GetTerrainCenter() - base;
+	dir.y = 0.f;
+	const float dl = std::sqrt(dir.x * dir.x + dir.z * dir.z);
+	dir = (dl > 1.f) ? AIFloat3(dir.x / dl, 0.f, dir.z / dl) : AIFloat3(1.f, 0.f, 0.f);
+	const AIFloat3 perp(-dir.z, 0.f, dir.x);
+	CMap* map = c->GetMap();
+	const CMetalData::Metals& spots = c->GetMetalManager()->GetSpots();
+	std::vector<bool> spotUsed(spots.size(), false);
+	std::string section = "eco";
+	int nEco = 0, nDef = 0, nArmy = 0, skipped = 0, defIdx = 0, armyIdx = 0;
+	AIFloat3 facPos = base;
+	bool facSet = false;
+	std::string missing;
+	size_t s = 0;
+	while (s < full.size()) {
+		while ((s < full.size()) && std::isspace((unsigned char)full[s])) {
+			++s;
+		}
+		size_t e = s;
+		while ((e < full.size()) && !std::isspace((unsigned char)full[e])) {
+			++e;
+		}
+		if (e == s) {
+			break;
+		}
+		const std::string tok = full.substr(s, e - s);
+		s = e;
+		if (tok[0] == '@') {
+			section = tok.substr(1);
+			continue;
+		}
+		if ((tok.compare(0, 6, "metal=") == 0) || (tok.compare(0, 7, "energy=") == 0)) {
+			const bool isM = (tok[0] == 'm');
+			ch->GiveMeResource(isM ? c->GetEconomyManager()->GetMetalRes() : c->GetEconomyManager()->GetEnergyRes(),
+					(float)atof(tok.c_str() + (isM ? 6 : 7)));
+			continue;
+		}
+		const size_t star = tok.find('*');
+		const std::string name = tok.substr(0, star);
+		const int count = (star == std::string::npos) ? 1 : std::max(0, atoi(tok.c_str() + star + 1));
+		CCircuitDef* cd = c->GetCircuitDef(name.c_str());
+		if (cd == nullptr) {
+			missing += name + ",";
+			skipped += count;
+			continue;
+		}
+		UnitDef* ud = cd->GetDef();
+		const bool isFac = !cd->IsMobile() && cd->IsBuilder() && !cd->IsAssist();
+		for (int k = 0; k < count; ++k) {
+			AIFloat3 pos(-1.f, 0.f, 0.f);
+			if (cd->IsMex()) {
+				int best = -1;
+				float bestD = std::numeric_limits<float>::max();
+				for (size_t i = 0; i < spots.size(); ++i) {
+					if (spotUsed[i] || !map->IsPossibleToBuildAt(ud, spots[i].position, 0)) {
+						continue;
+					}
+					const float d = spots[i].position.SqDistance2D(base);
+					if (d < bestD) {
+						bestD = d;
+						best = (int)i;
+					}
+				}
+				if (best >= 0) {
+					spotUsed[best] = true;
+					pos = spots[best].position;
+				}
+			} else if (section == "army") {
+				const int row = armyIdx / 8, col = armyIdx % 8;
+				++armyIdx;
+				pos = base + dir * (350.f + row * 60.f) + perp * ((col - 3.5f) * 60.f);
+				CTerrainManager::CorrectPosition(pos);
+			} else if (section == "def") {
+				const int ring = defIdx / 7, slot = defIdx % 7;
+				++defIdx;
+				const float ang = (slot - 3) * 0.32f + ring * 0.16f;
+				const AIFloat3 d2(dir.x * std::cos(ang) - dir.z * std::sin(ang), 0.f, dir.x * std::sin(ang) + dir.z * std::cos(ang));
+				AIFloat3 want = base + d2 * (550.f + ring * 150.f);
+				CTerrainManager::CorrectPosition(want);
+				pos = map->FindClosestBuildSite(ud, want, 400.f, 2, 0);
+			} else {
+				pos = map->FindClosestBuildSite(ud, (cd->IsAssist() && facSet) ? facPos : base, 1200.f, isFac ? 4 : 2, 0);
+			}
+			if (pos.x < 0.f) {
+				++skipped;
+				continue;
+			}
+			const int id = ch->GiveMeUnit(ud, pos);
+			if (id <= 0) {
+				++skipped;
+				continue;
+			}
+			barbScenIds[ai].push_back(id);
+			if (isFac && !facSet) {
+				facPos = pos;
+				facSet = true;
+			}
+			if (section == "army") {
+				++nArmy;
+			} else if (section == "def") {
+				++nDef;
+			} else {
+				++nEco;
+			}
+		}
+	}
+	if (!c->IsCheating()) {
+		ch->SetEnabled(false);
+	}
+	c->LOG("[SCENARIO] ai=%d frame=%d faction=%s spawned eco=%d def=%d army=%d skipped=%d missing=%s spec=%s", ai, frame,
+			fac.c_str(), nEco, nDef, nArmy, skipped, missing.empty() ? "-" : missing.c_str(), spec.c_str());
+}
+
+static void BarbScenarioTick(CCircuitAI* c, int frame)
+{
+	const int ai = c->GetSkirmishAIId();
+	static std::map<int, int> stage;
+	int& st = stage[ai];
+	const char* fv = getenv("BARB_SCENARIO_FRAME");
+	const int at = (fv != nullptr) ? std::max(1, atoi(fv)) : 60;
+	if ((st == 0) && (frame >= at)) {
+		st = 1;
+		const std::string spec = BarbEnvAI("BARB_SCENARIO", ai);
+		if (!spec.empty() && (spec != "-") && (spec != "0")) {
+			BarbScenarioSpawn(c, frame, spec);
+		}
+	} else if ((st == 1) && (frame >= at + FRAMES_PER_SEC * 10)) {
+		st = 2;
+		const std::vector<int>& ids = barbScenIds[ai];
+		if (!ids.empty()) {
+			int alive = 0, withTask = 0, idle = 0;
+			for (int id : ids) {
+				CCircuitUnit* u = c->GetTeamUnit(id);
+				if (u == nullptr) {
+					continue;
+				}
+				++alive;
+				IUnitTask* t = u->GetTask();
+				if ((t == nullptr) || (t->GetType() == IUnitTask::Type::IDLE) || (t->GetType() == IUnitTask::Type::NIL)) {
+					++idle;
+				} else {
+					++withTask;
+				}
+			}
+			c->LOG("[SCENARIO CHECK] ai=%d spawned=%d alive=%d withTask=%d idleOrNone=%d", ai, (int)ids.size(), alive, withTask, idle);
+		}
+	}
+
+	if (!BarbPosLogOn(ai)) {
+		return;
+	}
+	static std::map<int, bool> cfgDone;
+	if (!cfgDone[ai]) {
+		cfgDone[ai] = true;
+		const AIFloat3& b = c->GetSetupManager()->GetBasePos();
+		c->LOG("[POS CFG] ai=%d w=%d h=%d base=%.0f,%.0f", ai, CTerrainManager::GetTerrainWidth(), CTerrainManager::GetTerrainHeight(), b.x, b.z);
+	}
+	const bool mob = (frame % (FRAMES_PER_SEC * 2) == ai % (FRAMES_PER_SEC * 2));
+	const bool bld = (frame % (FRAMES_PER_SEC * 30) == ai % (FRAMES_PER_SEC * 2));
+	if (!mob && !bld) {
+		return;
+	}
+	std::string line;
+	int n = 0, part = 0;
+	char buf[96];
+	auto flush = [&](const char* tag) {
+		if (!line.empty()) {
+			c->LOG("[%s] ai=%d f=%d p=%d %s", tag, ai, frame, part++, line.c_str());
+			line.clear();
+		}
+	};
+	for (int pass = 0; pass < 2; ++pass) {
+		if ((pass == 0 && !mob) || (pass == 1 && !bld)) {
+			continue;
+		}
+		const char* tag = (pass == 0) ? "POS" : "POSB";
+		part = 0;
+		for (auto& kv : c->GetTeamUnits()) {
+			CCircuitUnit* u = kv.second;
+			CCircuitDef* d = u->GetCircuitDef();
+			if (d->IsMobile() != (pass == 0)) {
+				continue;
+			}
+			const AIFloat3& p = u->GetPos(frame);
+			if (pass == 0) {
+				char tc = '-';
+				IUnitTask* t = u->GetTask();
+				if (t != nullptr) {
+					switch (t->GetType()) {
+						case IUnitTask::Type::BUILDER: tc = 'b'; break;
+						case IUnitTask::Type::FACTORY: tc = 'f'; break;
+						case IUnitTask::Type::RETREAT: tc = 'r'; break;
+						case IUnitTask::Type::IDLE:    tc = 'i'; break;
+						case IUnitTask::Type::WAIT:    tc = 'w'; break;
+						case IUnitTask::Type::PLAYER:  tc = 'p'; break;
+						case IUnitTask::Type::FIGHTER: tc = (char)('A' + (int)static_cast<IFighterTask*>(t)->GetFightType()); break;
+						default: tc = 'n'; break;
+					}
+				}
+				const float hp = std::max(0.f, std::min(1.f, u->GetHealthPercent()));
+				snprintf(buf, sizeof(buf), "%d,%d,%.0f,%.0f,%.0f,%c;", u->GetId(), d->GetId(), p.x, p.z, hp * 100.f, tc);
+			} else {
+				snprintf(buf, sizeof(buf), "%d,%d,%.0f,%.0f;", u->GetId(), d->GetId(), p.x, p.z);
+			}
+			line += buf;
+			++n;
+			if (line.size() > 800) {
+				flush(tag);
+			}
+		}
+		flush(tag);
+	}
+}
+
 static void BarbMeasureTick(CCircuitAI* c, int frame)
 {
 	if ((frame <= 0) || ((frame + c->GetSkirmishAIId() * 7) % FRAMES_PER_SEC != 0)) {
@@ -3002,6 +3306,7 @@ int CCircuitAI::Update(int frame)
 	destroyed.clear();
 	lastFrame = frame;
 	BarbMeasureTick(this, frame);  // batch12 [LEAK END] [CONF LOG] [OPP LOG]
+	BarbScenarioTick(this, frame);  // batch17z [SCENARIO] [POS] test harness
 	static bool barbDefsLogged = false;  // [DEFS LOG] exact unit id -> name list once per game - REMOVE BEFORE UPSTREAM
 	if (!barbDefsLogged && (frame > 0)) {
 		barbDefsLogged = true;

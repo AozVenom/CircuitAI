@@ -145,6 +145,8 @@ struct SCommEscape {
 	int started = -1;
 	float hp[3] = {1.f, 1.f, 1.f};  // batch17o4: commander health 2s, 4s, 6s ago (ring)
 	int hpI = 0;
+	AIFloat3 avoidPos = -RgtVector;  // batch17o6 [COMM AVOID] where it was last hit
+	int avoidUntil = -1;
 };
 static std::map<int, SCommEscape> commEscapes;
 // batch17o [ENDGAME] (17p) known rivals left: fewer rivals -> smaller home reserve
@@ -182,6 +184,17 @@ bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos)  // batch17o: used by RetreatT
 		*pos = it->second.pos;
 	}
 	return true;
+}
+bool BarbCommAvoid(CCircuitAI* c, const AIFloat3& p)  // batch17o6 [COMM AVOID] used by BuilderManager::MakeCommTask
+{
+	if (BarbOffCT(c, "BARB_NO_COMM_AVOID")) {
+		return false;
+	}
+	auto it = commEscapes.find(c->GetSkirmishAIId());
+	if ((it == commEscapes.end()) || (c->GetLastFrame() > it->second.avoidUntil) || !geom::is_valid(it->second.avoidPos)) {
+		return false;
+	}
+	return p.SqDistance2D(it->second.avoidPos) < SQUARE(BarbEnvF("BARB_COMM_AVOID_R", 700.f));
 }
 int BarbEndgameLevelPub(CCircuitAI* c);  // batch17o5b
 static int BarbEndgameLevel(CCircuitAI* c)  // batch17o
@@ -291,7 +304,9 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 			}
 			const float cr = ((s.anchor < 0) || (cid == s.anchor)) ? s.radius : std::min(3500.f, s.radius * 2.f);
 			const AIFloat3& tp = bt->GetPosition();
-			const bool farJob = geom::is_valid(tp) && (tp.SqDistance2D(basePos) > SQUARE(cr + 250.f));
+			const bool farJob = geom::is_valid(tp) && ((tp.SqDistance2D(basePos) > SQUARE(cr + 250.f))
+					|| BarbCommAvoid(circuit, tp));  // batch17o6 [COMM AVOID] a job where it was just hit
+
 			const bool isCollect = (bty == IBuilderTask::BuildType::RECLAIM) || (bty == IBuilderTask::BuildType::RESURRECT)
 					|| (bty == IBuilderTask::BuildType::REPAIR);
 			const bool farComm = isCollect && (cu->GetPos(frame).SqDistance2D(basePos) > SQUARE(cr + 400.f));
@@ -451,6 +466,8 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				foeC.y = basePos.y;
 				const bool fresh = (frame > ce.until);
 				ce.until = frame + FRAMES_PER_SEC * 30;
+				ce.avoidPos = foeC;  // batch17o6 [COMM AVOID] attackers' centre, or where it was hit if unseen
+				ce.avoidUntil = frame + FRAMES_PER_SEC * (30 + (int)BarbEnvF("BARB_COMM_AVOID_S", 120.f));
 				if (fresh) {
 					ce.started = frame;
 				}
@@ -520,6 +537,50 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d END after=%ds", circuit->GetSkirmishAIId(), frame / 1800,
 						frame % 1800 / 30, (frame - ce.started) / FRAMES_PER_SEC);
 				ce.started = -1;
+			}
+		}
+		if (!BarbOffCT(circuit, "BARB_NO_COMM_AWAY")) {  // batch17o6 [COMM AWAY] hurt away from base -> home to heal
+			struct SAway {
+				float hp[3] = {1.f, 1.f, 1.f};
+				int i = 0;
+			};
+			static std::map<int, SAway> aways;  // commander id -> health 2s, 4s, 6s ago
+			const float awayR = BarbEnvF("BARB_ESCAPE_R", 1100.f);
+			for (int cid : commIds) {
+				CCircuitUnit* cu = circuit->GetTeamUnit(cid);
+				if (cu == nullptr) {
+					continue;
+				}
+				SAway& a = aways[cid];
+				const float hpNow = cu->GetHealthPercent();
+				const float hpOld = a.hp[a.i];
+				a.hp[a.i] = hpNow;
+				a.i = (a.i + 1) % 3;
+				const AIFloat3 cp = cu->GetPos(frame);
+				if (cp.SqDistance2D(basePos) < SQUARE(awayR)) {
+					continue;  // near base: the escape check above covers it
+				}
+				IUnitTask* ct = cu->GetTask();
+				if ((ct == nullptr) || (ct->GetType() == IUnitTask::Type::RETREAT)) {
+					continue;
+				}
+				const bool dropping = (hpOld - hpNow >= BarbEnvF("BARB_ESCAPE_DROP", 0.08f));
+				const bool enemyHere = (circuit->GetInflMap()->GetEnemyInflAt(cp) > INFL_EPS);
+				if (!((hpNow < BarbEnvF("BARB_ESCAPE_HP", 0.75f)) && (dropping || enemyHere))) {
+					continue;
+				}
+				circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d START why=away hp=%.2f dropping=%d enemyHere=%d dist=%.0f",
+						circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, hpNow, dropping ? 1 : 0, enemyHere ? 1 : 0,
+						cp.distance2D(basePos));
+				IUnitTask* oldTask = ct;
+				circuit->GetScheduler()->RunJobAfter(CScheduler::GameJob([circuit, cid, oldTask]() {
+					CCircuitUnit* unit = circuit->GetTeamUnit(cid);
+					if ((unit == nullptr) || (unit->GetTask() != oldTask)) {
+						return;
+					}
+					CBuilderManager* builderMgr = circuit->GetBuilderManager();
+					builderMgr->AssignTask(unit, builderMgr->EnqueueRetreat());
+				}), 1);
 			}
 		}
 		if (!BarbOffCT(circuit, "BARB_NO_ENDGAME")) {  // batch17o [ENDGAME] known rivals (players with a known building)

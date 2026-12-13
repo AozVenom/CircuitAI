@@ -673,6 +673,21 @@ struct SBarbAirResp {
 	const char* sign = "none";
 };
 static std::map<int, SBarbAirResp> barbAirResp;
+static bool BarbAirPlantPending(CCircuitAI* c, CFactoryManager* fm)  // batch17o6 [ORDER FIX] air plant queued or being built
+{
+	for (IBuilderTask* t : c->GetBuilderManager()->GetTasks(IBuilderTask::BuildType::FACTORY)) {
+		if ((t->GetBuildDef() != nullptr) && (t->GetBuildDef()->GetMobileId() < 0)) {
+			return true;
+		}
+	}
+	for (const auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* cd = kv.second->GetCircuitDef();
+		if (!cd->IsMobile() && (cd->GetMobileId() < 0) && (fm->GetFactoryDef(cd) != nullptr) && kv.second->GetUnit()->IsBeingBuilt()) {
+			return true;
+		}
+	}
+	return false;
+}
 static void BarbAirTick(CCircuitAI* c)
 {
 	SBarbAirResp& r = barbAirResp[c->GetSkirmishAIId()];
@@ -730,9 +745,15 @@ static void BarbAirTick(CCircuitAI* c)
 			|| ((r.close > 0.f) && (em->GetAvgMetalIncome() >= 40.f));  // batch17o5d: starving -> AA towers, not a plant
 	const bool homeOk = !hs.rebuild && !((hs.threat > 150.f) && (hs.army < hs.threat));
 	const bool was = r.defend;
-	r.defend = recent && affordable && (homeOk || (r.close > 0.f));  // bombers over the base: fighters ARE the defence
+	const bool fix = !BarbOffEM(c, "BARB_NO_AIRRESP_FIX");  // batch17o6
+	const char* mi = getenv("BARB_AIRRESP_MININC");
+	const bool incomeOk = !fix || (em->GetAvgMetalIncome() >= ((mi != nullptr) ? (float)atof(mi) : 25.f));  // collapsing: AA towers
+	r.defend = recent && affordable && incomeOk && (homeOk || (r.close > 0.f));  // bombers over the base: fighters ARE the defence
 	if (was && !r.defend && recent && homeOk && (frame - r.onAt < FRAMES_PER_SEC * 90)) {
 		r.defend = true;  // batch17o5d: hold at least 90s
+	}
+	if (fix && was && !r.defend && recent && incomeOk && (homeOk || (r.close > 0.f))) {
+		r.defend = true;  // batch17o6: a dry bank doesn't switch it off; it stays on while air was seen in the last 3 min
 	}
 	if (r.defend && !was) {
 		r.onAt = frame;
@@ -785,7 +806,8 @@ static void BarbAirTick(CCircuitAI* c)
 		return;
 	}
 	CCircuitDef* repr = fm->GetRepresenter(plant);
-	c->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::HIGH, plant, base, (repr != nullptr) ? repr : plant));
+	c->GetBuilderManager()->Enqueue(TaskB::Factory(fix ? IBuilderTask::Priority::NOW : IBuilderTask::Priority::HIGH, plant, base,
+			(repr != nullptr) ? repr : plant));  // batch17o6 NOW: HIGH jobs are skipped while metal isn't in excess
 	const std::string pn(plant->GetDef()->GetName());
 	c->LOG("[AIR RESPONSE] ai=%d t=%d:%02d PLANT %s ordered (sign=%s seen=%.0f)", c->GetSkirmishAIId(), frame / 1800,
 			frame % 1800 / 30, pn.c_str(), r.sign, r.seen);
@@ -899,8 +921,19 @@ static void BarbNukeTick(CCircuitAI* c)
 		type = IBuilderTask::BuildType::BIG_GUN;
 		pos = base;
 	}
+	const bool barbOfix = !BarbOffEM(c, "BARB_NO_ORDER_FIX");  // batch17o6 [ORDER FIX]
+	if ((what != nullptr) && barbOfix) {
+		static std::map<int, int> barbPkgLast;
+		int& lastOrd = barbPkgLast[c->GetSkirmishAIId()];
+		if (frame - lastOrd < FRAMES_PER_SEC * 90) {
+			what = nullptr;  // one package order per 90 s: the last one may not show as queued yet
+		} else {
+			lastOrd = frame;
+		}
+	}
 	if (what != nullptr) {
-		bm->Enqueue(TaskB::Common(type, IBuilderTask::Priority::HIGH, def, pos, SQUARE_SIZE * 16));
+		const bool urgent = barbOfix && (enemySilo > 0) && (strcmp(what, "ANTINUKE") == 0);  // batch17o6 NOW vs a known silo
+		bm->Enqueue(TaskB::Common(type, urgent ? IBuilderTask::Priority::NOW : IBuilderTask::Priority::HIGH, def, pos, SQUARE_SIZE * 16));
 		const std::string dn(def->GetDef()->GetName());
 		c->LOG("[NUKE PKG] ai=%d t=%d:%02d %s %s ordered (enemySilo=%d enemyLRPC=%d own silo=%d amd=%d shield=%d lvl=%d income=%.0f e=%.0f)",
 				c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, what, dn.c_str(), enemySilo, enemyLrpc, ownSilo, ownAmd,
@@ -1092,7 +1125,9 @@ bool CEnemyManager::IsAirEndgame() const
 							plant = &d;
 						}
 					}
-					if (plant != nullptr) {
+					if ((plant != nullptr) && !BarbOffEM(circuit, "BARB_NO_ORDER_FIX") && BarbAirPlantPending(circuit, facMgr)) {
+						// batch17o6: the feeder plant is already queued or under construction - wait for it
+					} else if (plant != nullptr) {
 						CCircuitDef* repr = facMgr->GetRepresenter(plant);
 						circuit->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::NOW, plant, base,
 								(repr != nullptr) ? repr : plant));
@@ -1104,6 +1139,53 @@ bool CEnemyManager::IsAirEndgame() const
 								circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30);
 					}
 				}
+			}
+		}
+		if (s.on && (t2Air == 0) && !BarbOffEM(circuit, "BARB_NO_ORDER_FIX")) {  // batch17o6 [AIR END CHECK] why no T2 air plant?
+			static std::map<int, int> barbChk;
+			int& nextChk = barbChk[circuit->GetSkirmishAIId()];
+			if (frame >= nextChk) {
+				nextChk = frame + FRAMES_PER_SEC * 60;
+				int tasks = 0, assigned = 0, started = 0, able = 0, ableBusy = 0;
+				std::set<CCircuitDef*> t2Plants;
+				for (CCircuitDef& d : circuit->GetCircuitDefs()) {
+					if (!d.IsMobile() && (d.GetMobileId() < 0) && (facMgr->GetFactoryDef(&d) != nullptr)
+						&& (d.GetDef()->GetMinWaterDepth() <= 0.f) && !BarbIsT1(circuit, facMgr, &d))
+					{
+						t2Plants.insert(&d);
+					}
+				}
+				for (IBuilderTask* t : circuit->GetBuilderManager()->GetTasks(IBuilderTask::BuildType::FACTORY)) {
+					if ((t->GetBuildDef() != nullptr) && (t2Plants.count(t->GetBuildDef()) > 0)) {
+						++tasks;
+						assigned += (int)t->GetAssignees().size();
+						started += (t->GetTarget() != nullptr) ? 1 : 0;
+					}
+				}
+				for (const auto& kv : circuit->GetTeamUnits()) {
+					CCircuitDef* cd = kv.second->GetCircuitDef();
+					if (!cd->IsMobile() || !cd->IsBuilder()) {
+						continue;
+					}
+					bool can = false;
+					for (CCircuitDef* p : t2Plants) {
+						can = can || cd->CanBuild(p);
+					}
+					if (!can) {
+						continue;
+					}
+					++able;
+					IUnitTask* ut = kv.second->GetTask();
+					if ((ut != nullptr) && (ut->GetType() == IUnitTask::Type::BUILDER)
+						&& (static_cast<IBuilderTask*>(ut)->GetBuildType() != IBuilderTask::BuildType::FACTORY))
+					{
+						++ableBusy;
+					}
+				}
+				CEconomyManager* chkEm = circuit->GetEconomyManager();
+				circuit->LOG("[AIR END CHECK] ai=%d t=%d:%02d t2PlantTasks=%d assigned=%d started=%d buildersAble=%d onOtherJobs=%d metal=%.0f/%.0f income=%.0f",
+						circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, tasks, assigned, started, able, ableBusy,
+						chkEm->GetMetalCur(), chkEm->GetMetalStore(), chkEm->GetAvgMetalIncome());
 			}
 		}
 		if (s.hold != wasHold) {

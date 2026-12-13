@@ -77,6 +77,8 @@ static bool BarbOff(const CCircuitAI* c, const char* name)
 
 using namespace springai;
 
+bool BarbCommAvoid(CCircuitAI* c, const AIFloat3& p);  // batch17o6 [COMM AVOID] CombatTask.cpp
+
 CBuilderManager::CBuilderManager(CCircuitAI* circuit)
 		: ITaskModule(circuit, new CBuilderScript(circuit->GetScriptManager(), this))
 		, assistCount(0)
@@ -1215,6 +1217,11 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 				&& (candidate->GetBuildType() != IBuilderTask::BuildType::FACTORY)
 				&& geom::is_valid(candidate->GetPosition())
 				&& (basePos.SqDistance2D(candidate->GetPosition()) > sqMaxBaseRange))
+			{
+				continue;
+			}
+			if ((candidate->GetBuildType() != IBuilderTask::BuildType::FACTORY) && geom::is_valid(candidate->GetPosition())
+				&& BarbCommAvoid(circuit, candidate->GetPosition()))  // batch17o6 [COMM AVOID]
 			{
 				continue;
 			}

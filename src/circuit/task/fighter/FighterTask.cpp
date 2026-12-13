@@ -23,6 +23,8 @@ namespace circuit {
 
 using namespace springai;
 
+float BarbWaveRetreatLine(const void* task, float def);  // batch17y2 [WAVE] AttackTask.cpp
+
 F3Vec IFighterTask::urgentPositions;  // NOTE: micro-opt
 F3Vec IFighterTask::enemyPositions;  // NOTE: micro-opt
 
@@ -126,7 +128,7 @@ void IFighterTask::OnUnitDamaged(CCircuitUnit* unit, CEnemyInfo* attacker)
 			}
 			return;
 		}
-	} else if ((healthPerc > cdef->GetRetreat()) && !unit->IsDisarmed(frame)) {
+	} else if ((healthPerc > BarbWaveRetreatLine(this, cdef->GetRetreat())) && !unit->IsDisarmed(frame)) {  // batch17y2
 		if (cdef->IsRoleHeavy() && (healthPerc < 0.9f) && !unit->IsAttrNoRepair()) {
 			circuit->GetBuilderManager()->Enqueue(TaskB::Repair(IBuilderTask::Priority::NOW, unit));
 		}

@@ -27,12 +27,54 @@
 #include "AISCommands.h"
 #include <cstdio>  // [CLOAK LOG] - REMOVE BEFORE UPSTREAM
 #include <cstdlib>  // [CLOAK TEST] - REMOVE BEFORE UPSTREAM
+#include <cstring>  // batch17o6
+#include <map>  // batch17o6
+#include <string>  // batch17o6
+#include <algorithm>  // batch17o6
+#include "Log.h"  // batch17o6
 
 namespace circuit {
 
 using namespace springai;
 
 bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos);  // batch17o [COMM ESCAPE] in CombatTask.cpp
+static bool BarbOffRT(const CCircuitAI* c, const char* name)  // batch17o6: set = off; "ai3,ai5" = off for those AIs
+{
+	const char* v = getenv(name);
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	return (std::string(",") + v + ",").find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+// batch17o6 [COMM HEAL] health a retreating commander must reach before it goes back to work
+static float BarbCommHealHp(CCircuitAI* c, CCircuitUnit* unit, int frame)
+{
+	CCircuitDef* cdef = unit->GetCircuitDef();
+	if (BarbOffRT(c, "BARB_NO_COMM_HEAL")) {
+		return cdef->GetRetreat();
+	}
+	struct SHeal {
+		int frame = 0;
+		float hp = 0.f;
+	};
+	static std::map<int, SHeal> heals;  // unit id -> last time its health rose
+	SHeal& h = heals[unit->GetId()];
+	const float hp = unit->GetHealthPercent();
+	if ((hp > h.hp + 0.02f) || (frame - h.frame > FRAMES_PER_SEC * 600)) {
+		h.hp = hp;
+		h.frame = frame;
+	} else if (hp < h.hp) {
+		h.hp = hp;  // took damage: a new baseline, the 60 s clock keeps running
+	}
+	if (frame - h.frame > FRAMES_PER_SEC * 60) {
+		return cdef->GetRetreat();  // nobody is repairing it: don't wait forever
+	}
+	const char* v = getenv("BARB_COMM_HEAL_HP");
+	return std::max(cdef->GetRetreat(), (v != nullptr) ? (float)atof(v) : 0.85f);
+}
 
 CRetreatTask::CRetreatTask(ITaskModule* mgr, int timeout)
 		: IUnitTask(mgr, Priority::NORMAL, Type::RETREAT, timeout)
@@ -216,14 +258,28 @@ void CRetreatTask::Update()
 					frame, cdef->GetCloakCost(), circuit->GetEconomyManager()->GetAvgEnergyIncome());  // [CLOAK LOG] - REMOVE BEFORE UPSTREAM
 		}
 		const bool escaping = cdef->IsRoleComm() && BarbCommEscape(circuit, nullptr);  // batch17o
+		const float barbHeal = cdef->IsRoleComm() ? BarbCommHealHp(circuit, unit, frame) : cdef->GetRetreat();  // batch17o6
+		if (cdef->IsRoleComm() && isExecute && (healthPerc < 0.98f) && !BarbOffRT(circuit, "BARB_NO_COMM_HEAL")
+			&& (circuit->GetInflMap()->GetEnemyInflAt(unit->GetPos(frame)) < INFL_EPS))
+		{
+			circuit->GetBuilderManager()->Enqueue(TaskB::Repair(IBuilderTask::Priority::NOW, unit));  // batch17o6 one per unit (deduped)
+		}
 		if (isRepaired && !unit->IsDisarmed(frame) && !escaping) {
+			if (cdef->IsRoleComm()) {
+				circuit->LOG("[COMM HEAL] ai=%d t=%d:%02d released hp=%.2f (repaired)", circuit->GetSkirmishAIId(), frame / 1800,
+						frame % 1800 / 30, healthPerc);
+			}
 			Recovered(unit);
 		} else if (unit->IsForceUpdate(frame) || isExecute) {
 			Start(unit);
 		} else if ((circuit->GetBindedRole(cdef->GetMainRole()) == ROLE_TYPE(BUILDER))
-			&& (!cdef->IsRoleComm() || ((healthPerc >= cdef->GetRetreat()) && !escaping))  // batch17o
+			&& (!cdef->IsRoleComm() || ((healthPerc >= barbHeal) && !escaping))  // batch17o; batch17o6 heal line
 			&& (circuit->GetInflMap()->GetEnemyInflAt(unit->GetPos(frame)) < INFL_EPS))
 		{
+			if (cdef->IsRoleComm()) {
+				circuit->LOG("[COMM HEAL] ai=%d t=%d:%02d released hp=%.2f line=%.2f", circuit->GetSkirmishAIId(), frame / 1800,
+						frame % 1800 / 30, healthPerc, barbHeal);
+			}
 			Recovered(unit);
 		}
 	}

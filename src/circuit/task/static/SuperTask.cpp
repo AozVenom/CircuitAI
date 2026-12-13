@@ -34,6 +34,7 @@ namespace circuit {
 static std::map<int, std::vector<std::pair<springai::AIFloat3, int>>> barbNukeSpots;
 static std::map<int, std::vector<std::pair<springai::AIFloat3, int>>> barbNukeCovered;  // batch17u4 strikes into cover
 static std::map<int, bool> barbNukeLastCovered;  // batch17u4: silo unit id -> its current target is under cover
+static std::map<int, std::vector<std::pair<springai::AIFloat3, int>>> barbNukeStruck;  // batch17u5 launch spots, kept 20 min
 
 using namespace springai;
 
@@ -182,10 +183,24 @@ void CSuperTask::Update()
 		}
 		return n < 2;
 	};
+	std::vector<std::pair<AIFloat3, int>>& barbStruck = barbNukeStruck[circuit->GetSkirmishAIId()];  // batch17u5
+	barbStruck.erase(std::remove_if(barbStruck.begin(), barbStruck.end(),
+			[frame](const std::pair<AIFloat3, int>& s) { return frame - s.second > FRAMES_PER_SEC * 1200; }), barbStruck.end());
+	auto barbGhost = [&barbStruck](CEnemyInfo* e) {  // batch17u5: a building we nuked and have not seen since
+		if (e->GetCircuitDef()->IsMobile() || e->IsInRadarOrLOS()) {
+			return false;
+		}
+		for (const auto& s : barbStruck) {
+			if ((e->GetPos().SqDistance2D(s.first) < SQUARE(900.f)) && (e->GetData()->GetLastSeen() < s.second + FRAMES_PER_SEC * 90)) {
+				return true;
+			}
+		}
+		return false;
+	};
 	std::vector<std::pair<AIFloat3, int>>& barbSpots = barbNukeSpots[circuit->GetSkirmishAIId()];
 	barbSpots.erase(std::remove_if(barbSpots.begin(), barbSpots.end(),
 			[frame](const std::pair<AIFloat3, int>& s) { return frame - s.second > FRAMES_PER_SEC * 240; }), barbSpots.end());
-	auto barbWorth = [barbNuke, barbMin, &barbSpots, circuit](const CEnemyManager::SEnemyGroup& g) {
+	auto barbWorth = [barbNuke, barbMin, &barbSpots, &barbGhost, circuit](const CEnemyManager::SEnemyGroup& g) {  // batch17u5
 		if (!barbNuke) {
 			return g.cost;
 		}
@@ -201,8 +216,8 @@ void CSuperTask::Update()
 				continue;
 			}
 			const CCircuitDef* ed = enemy->GetCircuitDef();
-			if (ed->IsMobile() && !enemy->IsInRadarOrLOS()) {
-				continue;  // batch17u4: stale position of something that moves
+			if ((ed->IsMobile() && !enemy->IsInRadarOrLOS()) || barbGhost(enemy)) {
+				continue;  // batch17u4: stale position of something that moves; batch17u5: or a building we nuked unseen since
 			}
 			const float w = ed->IsRoleComm() ? (enemy->IsInLOS() ? 2.f : 0.f) : (!ed->IsMobile() ? 1.5f : 0.5f);
 			known += enemy->GetCost() * w;
@@ -265,8 +280,8 @@ void CSuperTask::Update()
 				continue;
 			}
 			const CCircuitDef* ed = enemy->GetCircuitDef();
-			if ((ed->IsMobile() && !enemy->IsInRadarOrLOS()) || (ed->IsRoleComm() && !enemy->IsInLOS())) {
-				continue;  // batch17u4: no stale aim points
+			if ((ed->IsMobile() && !enemy->IsInRadarOrLOS()) || (ed->IsRoleComm() && !enemy->IsInLOS()) || barbGhost(enemy)) {
+				continue;  // batch17u4: no stale aim points; batch17u5: no ghost buildings
 			}
 			bool recent = false;  // batch17u4: cooldown on the aim point itself
 			for (const auto& sp : barbSpots) {
@@ -347,6 +362,7 @@ void CSuperTask::ExecuteAttack(CCircuitUnit* unit)
 		const std::string un(unit->GetCircuitDef()->GetDef()->GetName());
 		if (isFiring && ((un == "armsilo") || (un == "corsilo"))) {  // batch17u [NUKE TARGET] log each launch
 			barbNukeSpots[circuit->GetSkirmishAIId()].push_back({targetPos, frame});  // batch17u2
+			barbNukeStruck[circuit->GetSkirmishAIId()].push_back({targetPos, frame});  // batch17u5
 			const bool cov = barbNukeLastCovered[unit->GetId()];  // batch17u4
 			if (cov) {
 				barbNukeCovered[circuit->GetSkirmishAIId()].push_back({targetPos, frame});
