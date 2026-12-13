@@ -8,8 +8,8 @@ SInitInfo AiInit()
 {
 	AiLog("hard_aggressive AngelScript Rules!");
 
-	//dictionary@ mo = aiSetupMgr.GetModOptions();
-	//aiSetupMgr.SetWaterHarmful(string(mo["map_waterislava"]) == "1");
+	dictionary@ mo = aiSetupMgr.GetModOptions();  // batch17L [LAVA]
+	aiSetupMgr.SetWaterHarmful(string(mo["map_waterislava"]) == "1");  // batch17L: BAR lava is a game script, engine says 0 damage
 
 	SInitInfo data;
 	data.armor = InitArmordef();

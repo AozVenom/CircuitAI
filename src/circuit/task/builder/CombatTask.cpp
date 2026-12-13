@@ -29,6 +29,7 @@
 #include <map>  // [COMM LEASH]
 
 #include "map/ThreatMap.h"  // batch17o [COMM ESCAPE]
+#include "spring/SpringMap.h"  // batch17L [LAVA]
 #include "Log.h"  // batch17o: circuit->LOG
 #include "unit/enemy/EnemyManager.h"  // batch17o
 #include <cstring>  // batch17o
@@ -478,8 +479,14 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				const float away = BarbEnvF("BARB_ESCAPE_AWAY", 1800.f);
 				float best = std::numeric_limits<float>::max();
 				AIFloat3 bestPos = -RgtVector;
+				const bool lavaMap = circuit->GetTerrainManager()->IsWaterAVoid();  // batch17L [LAVA] water is lava (or void)
+				int lavaSkip = 0;
 				auto consider = [&](AIFloat3 p, float bonus) {
 					CTerrainManager::CorrectPosition(p);
+					if (lavaMap && (circuit->GetMap()->GetElevationAt(p.x, p.z) < 8.f)) {  // batch17L: never escape into lava
+						++lavaSkip;
+						return;
+					}
 					if (p.SqDistance2D(foeC) < SQUARE(away)) return;
 					const float d = p.distance2D(from);
 					if (d > 6000.f) return;
@@ -509,9 +516,9 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				}
 				if (fresh || (frame - ce.lastLog > FRAMES_PER_SEC * 10)) {
 					ce.lastLog = frame;
-					circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d %s why=%s hp=%.2f foe=%.0f air=%.0f foeMax=%.0f own=%.0f to=(%.0f,%.0f) dist=%.0f",
+					circuit->LOG("[COMM ESCAPE] ai=%d t=%d:%02d %s why=%s hp=%.2f foe=%.0f air=%.0f foeMax=%.0f own=%.0f to=(%.0f,%.0f) dist=%.0f lavaSkip=%d",
 							circuit->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, fresh ? "START" : "hold",
-							bigHit ? "big" : ((foe >= 1.f) ? "hurt" : "unseen"), commHp, foe, foeAir, foeMax, own, ce.pos.x, ce.pos.z, geom::is_valid(ce.pos) ? ce.pos.distance2D(from) : -1.f);
+							bigHit ? "big" : ((foe >= 1.f) ? "hurt" : "unseen"), commHp, foe, foeAir, foeMax, own, ce.pos.x, ce.pos.z, geom::is_valid(ce.pos) ? ce.pos.distance2D(from) : -1.f, lavaSkip);
 				}
 				if (geom::is_valid(ce.pos)) {
 					for (int cid : commIds) {

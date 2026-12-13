@@ -15,6 +15,7 @@
 #include "util/math/RagMatrix.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
+#include <cstdlib>  // batch17L [LAVA]
 #include "json/json.h"
 
 #include "spring/SpringCallback.h"
@@ -104,7 +105,12 @@ void CTerrainData::Init(CCircuitAI* circuit)
 	float waterDamage = map->GetWaterDamage();  // scaled by (UNIT_SLOWUPDATE_RATE / GAME_SPEED)
 	std::string waterText = "  Water Damage: " + utils::float_to_string(waterDamage/*, "%-.*G"*/);
 	// @see rts/Sim/MoveTypes/MoveDefHandler.cpp
-	if ((waterDamage > 0) || circuit->GetSetupManager()->IsWaterHarmful()) {  // >= MAX_ALLOWED_WATER_DAMAGE_GMM
+	// batch17L [LAVA] BAR's lava (modoption map_waterislava) is a game script and the engine reports 0 water damage:
+	// the profile's init.as passes the modoption in; BARB_NO_LAVA=1 ignores it (old behaviour)
+	const bool lavaMod = circuit->GetSetupManager()->IsWaterHarmful();
+	const bool lavaOn = lavaMod && (getenv("BARB_NO_LAVA") == nullptr);
+	circuit->LOG("[LAVA] ai=%d modoption=%d on=%d waterDamage=%.2f", circuit->GetSkirmishAIId(), lavaMod ? 1 : 0, lavaOn ? 1 : 0, waterDamage);
+	if ((waterDamage > 0) || lavaOn) {  // >= MAX_ALLOWED_WATER_DAMAGE_GMM
 		waterIsHarmful = true;
 		waterText += " (This map's water is harmful to land units";
 //		if (waterDamage >= MAX_ALLOWED_WATER_DAMAGE_HMM) {  // TODO: Mark water blocks as threat?
