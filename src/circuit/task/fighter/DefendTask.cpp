@@ -27,6 +27,13 @@
 
 #include "OOAICallback.h"
 #include "AISCommands.h"
+#include "unit/enemy/EnemyManager.h"  // batch17A [ATTACK DECIDE]
+#include "Log.h"  // batch17A
+#include <map>  // batch17A
+#include <cstdlib>  // batch17A
+#include <cstring>  // batch17A
+#include <string>  // batch17A
+#include <algorithm>  // batch17A
 
 namespace circuit {
 
@@ -73,6 +80,254 @@ static void SelectHomeReserve(CCircuitAI* circuit, CMilitaryManager* militaryMgr
 	}
 }
 
+// batch17A [ATTACK DECIDE] a home army that has been strong enough for a reachable target for 45 s goes out
+float BarbWaveDefenceAt(CCircuitAI* c, const AIFloat3& pos);  // batch17A: AttackTask.cpp (17y4 defence count)
+static std::map<const void*, int> barbStrongSince;  // defend task -> frame it first qualified
+static std::map<int, int> barbDecideLog;  // ai -> frame of the last [ATTACK WAIT] line
+static bool BarbAdOff(const CCircuitAI* c)  // set = off; "ai3,ai5" = off for those AIs
+{
+	const char* v = getenv("BARB_NO_ATTACK_DECIDE");
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+static float BarbAdEnv(const char* name, float def)
+{
+	const char* v = getenv(name);
+	return (v != nullptr) ? (float)atof(v) : def;
+}
+static bool BarbAttackDecide(CCircuitAI* c, const void* t, size_t nUnits, CCircuitUnit* leader,
+		float power, float threshold, bool engaged)
+{
+	if (BarbAdOff(c) || (leader == nullptr)) {
+		return false;
+	}
+	const int frame = c->GetLastFrame();
+	const int ai = c->GetSkirmishAIId();
+	const float minPow = BarbAdEnv("BARB_ATTACK_MIN_POWER", 120.f);
+	const float need = BarbAdEnv("BARB_ATTACK_RATIO", 1.3f);
+	const size_t minUnits = (size_t)std::max(1.f, BarbAdEnv("BARB_ATTACK_MIN_UNITS", 6.f));
+	const char* why = nullptr;
+	float home = 0.f;
+	float maxRatio = 0.f;
+	float tgtDef = 0.f;
+	float tgtDist = -1.f;
+	AIFloat3 tgtPos = -RgtVector;
+	int clusters = 0;
+	if (frame < FRAMES_PER_SEC * 60 * BarbAdEnv("BARB_ATTACK_MIN_T", 6.f)) {
+		why = "early";
+	} else if (engaged) {
+		why = "engaged";
+	} else if ((nUnits < minUnits) || (power < minPow)) {
+		why = "small";
+	} else {
+		home = BarbWaveDefenceAt(c, c->GetSetupManager()->GetBasePos());
+		if (home > 0.5f * power) {
+			why = "home";
+		} else {
+			CTerrainManager* tm = c->GetTerrainManager();
+			SArea* area = leader->GetArea();
+			const AIFloat3& from = leader->GetPos(frame);
+			for (const CEnemyManager::SEnemyGroup& g : c->GetEnemyManager()->GetEnemyGroups()) {
+				if (g.units.empty() || (g.cost <= 0.f)) {
+					continue;  // nothing known there worth hitting
+				}
+				if (!tm->CanMoveToPos(area, g.pos)) {
+					continue;  // other island / behind lava
+				}
+				++clusters;
+				const float def = std::max(1.f, BarbWaveDefenceAt(c, g.pos));
+				const float ratio = power / def;
+				maxRatio = std::max(maxRatio, ratio);
+				if (ratio < need) {
+					continue;
+				}
+				const float d = from.distance2D(g.pos);
+				if ((tgtDist < 0.f) || (d < tgtDist)) {
+					tgtDist = d;
+					tgtDef = def;
+					tgtPos = g.pos;
+				}
+			}
+			if (tgtDist < 0.f) {
+				why = "strong";
+			}
+		}
+	}
+	auto it = barbStrongSince.find(t);
+	float held = 0.f;
+	if (why == nullptr) {
+		if (it == barbStrongSince.end()) {
+			it = barbStrongSince.emplace(t, frame).first;
+		}
+		held = (float)(frame - it->second) / FRAMES_PER_SEC;
+		if (held >= BarbAdEnv("BARB_ATTACK_WAIT_S", 45.f)) {
+			c->LOG("[ATTACK DECIDE] ai=%d t=%d:%02d GO units=%d power=%.0f threshold=%.0f target=(%.0f,%.0f) dist=%.0f defence=%.0f ratio=%.2f home=%.0f held=%.0fs",
+					ai, frame / 1800, frame % 1800 / 30, (int)nUnits, power, threshold, tgtPos.x, tgtPos.z, tgtDist, tgtDef,
+					power / std::max(1.f, tgtDef), home, held);
+			barbStrongSince.erase(it);
+			return true;
+		}
+		why = "wait";
+	} else if (it != barbStrongSince.end()) {
+		barbStrongSince.erase(it);
+	}
+	int& last = barbDecideLog[ai];
+	if ((strcmp(why, "early") != 0) && (frame - last >= FRAMES_PER_SEC * 120)) {
+		last = frame;
+		c->LOG("[ATTACK WAIT] ai=%d t=%d:%02d why=%s units=%d power=%.0f threshold=%.0f home=%.0f clusters=%d bestRatio=%.2f held=%.0fs",
+				ai, frame / 1800, frame % 1800 / 30, why, (int)nUnits, power, threshold, home, clusters, maxRatio, held);
+	}
+	return false;
+}
+
+// batch17A2 [ATTACK GATHER] judge and send the home army as one: BARb keeps it in many small defend tasks
+static bool BarbGatherOff(const CCircuitAI* c)  // set = off; "ai3,ai5" = off for those AIs
+{
+	const char* v = getenv("BARB_NO_ATTACK_GATHER");
+	if (v == nullptr) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	const std::string list = std::string(",") + v + ",";
+	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
+}
+static bool BarbIsHomeAttackGroup(const IFighterTask* t)
+{
+	return (t->GetFightType() == IFighterTask::FightType::DEFEND)
+		&& (static_cast<const CDefendTask*>(t)->GetPromote() == IFighterTask::FightType::ATTACK);
+}
+static bool BarbAttackDecideHome(CCircuitAI* c, CMilitaryManager* mm, const void* t, size_t nUnits, CCircuitUnit* leader,
+		float power, float threshold, bool engaged)
+{
+	if (!BarbGatherOff(c)) {
+		nUnits = 0;
+		power = 0.f;
+		for (const IFighterTask* d : mm->GetTasks(IFighterTask::FightType::DEFEND)) {
+			if (BarbIsHomeAttackGroup(d)) {
+				nUnits += d->GetAssignees().size();
+				power += d->GetAttackPower();
+			}
+		}
+	}
+	return BarbAttackDecide(c, t, nUnits, leader, power, threshold, engaged);
+}
+// returns true if self still has units afterwards (it may have been emptied and aborted otherwise)
+static bool BarbGatherHome(CCircuitAI* c, CMilitaryManager* mm, CDefendTask* self)
+{
+	std::vector<IFighterTask*> groups;
+	for (IFighterTask* d : mm->GetTasks(IFighterTask::FightType::DEFEND)) {
+		if (BarbIsHomeAttackGroup(d)) {
+			groups.push_back(d);
+		}
+	}
+	const CCombatTask::SHomeReserve r = CCombatTask::GetHomeReserve(c);
+	float homeCost = 0.f;  // other home groups (raider groups etc.) already count as home value
+	for (const IFighterTask* d : mm->GetTasks(IFighterTask::FightType::DEFEND)) {
+		if (!BarbIsHomeAttackGroup(d)) {
+			for (CCircuitUnit* u : d->GetAssignees()) {
+				homeCost += u->GetCircuitDef()->GetCostM();
+			}
+		}
+	}
+	std::vector<CCircuitUnit*> order;
+	for (int pass = 0; pass < 2; ++pass) {  // non-raiders first, raiders last
+		for (IFighterTask* d : groups) {
+			for (CCircuitUnit* u : d->GetAssignees()) {
+				if (u->GetCircuitDef()->IsRoleRaider() == (pass == 1)) {
+					order.push_back(u);
+				}
+			}
+		}
+	}
+	std::set<CCircuitUnit*> keep;
+	for (CCircuitUnit* u : order) {
+		const float cost = u->GetCircuitDef()->GetCostM();
+		if (homeCost + cost * 0.5f > r.target) {
+			break;
+		}
+		keep.insert(u);
+		homeCost += cost;
+	}
+	bool selfStays = false;
+	for (CCircuitUnit* u : self->GetAssignees()) {
+		if (keep.find(u) != keep.end()) {
+			selfStays = true;
+			break;
+		}
+	}
+	IFighterTask* attack = mm->Enqueue(TaskF::Common(IFighterTask::FightType::ATTACK));
+	int moved = 0;
+	float movedPower = 0.f;
+	for (CCircuitUnit* u : order) {  // copy: AssignTask edits the groups (an emptied one is aborted, deleted later)
+		if (keep.find(u) == keep.end()) {
+			movedPower += u->GetCircuitDef()->GetPower();
+			mm->AssignTask(u, attack);
+			++moved;
+		}
+	}
+	const int frame = c->GetLastFrame();
+	c->LOG("[ATTACK GATHER] ai=%d t=%d:%02d tasks=%d moved=%d kept=%d power=%.0f reserveTarget=%.0f",
+			c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, (int)groups.size(), moved, (int)keep.size(), movedPower, r.target);
+	return selfStays;
+}
+// batch17A2 [ARMY LOG] where the combat units are (measurement only)
+static std::map<int, int> barbArmyLog;  // ai -> frame of the last line
+static void BarbArmyLog(CCircuitAI* c, CMilitaryManager* mm, float threshold)
+{
+	if (getenv("BARB_NO_ARMY_LOG") != nullptr) {
+		return;
+	}
+	const int frame = c->GetLastFrame();
+	int& last = barbArmyLog[c->GetSkirmishAIId()];
+	if ((last != 0) && (frame - last < FRAMES_PER_SEC * 120)) {
+		return;
+	}
+	last = frame;
+	int homeT = 0, homeU = 0, bigU = 0, raidHomeU = 0, atkT = 0, atkU = 0, raidT = 0, raidU = 0, otherU = 0;
+	float homeP = 0.f, bigP = 0.f, raidHomeP = 0.f, atkP = 0.f, raidP = 0.f, otherP = 0.f;
+	for (int i = 0; i < static_cast<int>(IFighterTask::FightType::_SIZE_); ++i) {
+		const IFighterTask::FightType ft = static_cast<IFighterTask::FightType>(i);
+		for (const IFighterTask* t : mm->GetTasks(ft)) {
+			const int n = (int)t->GetAssignees().size();
+			const float p = t->GetAttackPower();
+			if (BarbIsHomeAttackGroup(t)) {
+				++homeT;
+				homeU += n;
+				homeP += p;
+				if (p > bigP) {
+					bigP = p;
+					bigU = n;
+				}
+			} else if (ft == IFighterTask::FightType::DEFEND) {
+				raidHomeU += n;
+				raidHomeP += p;
+			} else if (ft == IFighterTask::FightType::ATTACK) {
+				++atkT;
+				atkU += n;
+				atkP += p;
+			} else if (ft == IFighterTask::FightType::RAID) {
+				++raidT;
+				raidU += n;
+				raidP += p;
+			} else {
+				otherU += n;
+				otherP += p;
+			}
+		}
+	}
+	c->LOG("[ARMY LOG] ai=%d t=%d:%02d homeT=%d homeU=%d homeP=%.0f bigU=%d bigP=%.0f raidHomeU=%d raidHomeP=%.0f atkT=%d atkU=%d atkP=%.0f raidT=%d raidU=%d raidP=%.0f otherU=%d otherP=%.0f thr=%.0f",
+			c->GetSkirmishAIId(), frame / 1800, frame % 1800 / 30, homeT, homeU, homeP, bigU, bigP, raidHomeU, raidHomeP,
+			atkT, atkU, atkP, raidT, raidU, raidP, otherU, otherP, threshold);
+}
+
 CDefendTask::CDefendTask(ITaskModule* mgr, const AIFloat3& position,
 						 FightType check, FightType promote, float maxPower, float powerMod)
 		: ISquadTask(mgr, FightType::DEFEND, powerMod)
@@ -85,6 +340,7 @@ CDefendTask::CDefendTask(ITaskModule* mgr, const AIFloat3& position,
 
 CDefendTask::~CDefendTask()
 {
+	barbStrongSince.erase(this);  // batch17A
 }
 
 bool CDefendTask::CanAssignTo(CCircuitUnit* unit) const
@@ -147,7 +403,15 @@ void CDefendTask::Update()
 	 */
 	if (updCount % 32 == 1) {
 		CMilitaryManager* militaryMgr = static_cast<CMilitaryManager*>(manager);
-		if ((attackPower >= maxPower) || !militaryMgr->GetTasks(check).empty()) {
+		const bool barbGo = (attackPower < maxPower) && militaryMgr->GetTasks(check).empty()  // batch17A [ATTACK DECIDE]
+				&& (promote == IFighterTask::FightType::ATTACK)
+				&& BarbAttackDecideHome(manager->GetCircuit(), militaryMgr, this, units.size(), leader, attackPower, maxPower, state == State::ENGAGE);  // batch17A2
+		BarbArmyLog(manager->GetCircuit(), militaryMgr, maxPower);  // batch17A2
+		if (barbGo && !BarbGatherOff(manager->GetCircuit())) {  // batch17A2 [ATTACK GATHER] send the home army as one
+			if (!BarbGatherHome(manager->GetCircuit(), militaryMgr, this)) {
+				return;  // all our units left: RemoveAssignee() aborted this task
+			}
+		} else if ((attackPower >= maxPower) || !militaryMgr->GetTasks(check).empty() || barbGo) {
 			std::set<CCircuitUnit*> keep;  // [HOME RESERVE] these stay home in this task
 			SelectHomeReserve(manager->GetCircuit(), militaryMgr, this, units, leader, keep);
 			// [SURVIVAL FIRST] Exposed (crowded/central) spawn: no raiding parties before minute 8 - raiders

@@ -342,6 +342,10 @@ static float BarbWaveEnemyNear(CCircuitAI* c, const AIFloat3& pos)
 	}
 	return std::max(enemy, defence);  // batch17y4
 }
+float BarbWaveDefenceAt(CCircuitAI* c, const AIFloat3& pos)  // batch17A: for DefendTask [ATTACK DECIDE]
+{
+	return BarbWaveEnemyNear(c, pos);
+}
 // batch17y3: attack power of our other waves within 3500 of pos that aren't falling back / holding themselves
 static float BarbWaveIncoming(CCircuitAI* c, CAttackTask* t, const AIFloat3& pos)
 {
