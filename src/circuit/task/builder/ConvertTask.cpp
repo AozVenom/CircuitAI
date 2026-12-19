@@ -10,6 +10,10 @@
 #include "module/EconomyManager.h"
 #include "CircuitAI.h"
 #include "util/Utils.h"
+#include <cstdlib>  // batch18g2 [CONV EARLY] - REMOVE BEFORE UPSTREAM
+#include <cstring>
+#include <string>
+
 
 namespace circuit {
 
@@ -39,9 +43,24 @@ void CBConvertTask::Update()
 	}
 
 	CEconomyManager* economyMgr = manager->GetCircuit()->GetEconomyManager();
-	if (economyMgr->GetEnergyCur() < economyMgr->GetEnergyStore() * 0.55f) {
+	// [CONV EARLY] batch18g2: a converter costs 1 metal and only runs on spare energy, so an unstarted job is kept
+	// unless energy is really short (the old rule cancelled it whenever stored energy fell below 55%)
+	bool barbEarly = true;
+	if (const char* v = getenv("BARB_NO_CONV_EARLY")) {
+		const std::string list = std::string(",") + v + ",";
+		barbEarly = (strncmp(v, "ai", 2) == 0)
+				&& (list.find(",ai" + std::to_string(manager->GetCircuit()->GetSkirmishAIId()) + ",") == std::string::npos);
+	}
+	const char* barbCv = getenv("BARB_CONV_EARLY_CANCEL");  // batch18g4 setting
+	const float barbCancel = (barbCv != nullptr) ? (float)atof(barbCv) : 0.05f;
+	if (barbEarly ? (economyMgr->GetEnergyCur() < economyMgr->GetEnergyStore() * barbCancel)
+  // batch18g3: bank nearly empty
+
+				  : (economyMgr->GetEnergyCur() < economyMgr->GetEnergyStore() * 0.55f))
+	{
 		manager->AbortTask(this);
 	}
+
 }
 
 } // namespace circuit

@@ -86,7 +86,9 @@ void CBEnergyTask::Finish()
 	CEconomyManager* economyMgr = manager->GetCircuit()->GetEconomyManager();
 	economyMgr->ClearEnergyRequired();
 	if (economyMgr->IsEnergyStalling()) {
+		CEconomyManager::BarbESrc(manager->GetCircuit()->GetSkirmishAIId(), 5);  // batch18i
 		economyMgr->UpdateEnergyTasks(buildPos, initiator);
+
 	}
 
 	IBuilderTask::Finish();
@@ -114,7 +116,9 @@ bool CBEnergyTask::Reevaluate(CCircuitUnit* unit)
 					SetTaskPos(newPos);
 				} else {
 					manager->AbortTask(this);
+					CEconomyManager::BarbESrc(circuit->GetSkirmishAIId(), 6);  // batch18i
 					circuit->GetEconomyManager()->UpdateEnergyTasks(newPos, unit);
+
 					return false;
 				}
 			}

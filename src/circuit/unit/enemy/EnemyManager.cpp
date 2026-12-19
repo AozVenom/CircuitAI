@@ -965,9 +965,145 @@ void BarbAirWallInfo(CCircuitAI* c, float* nearOut, float* closeOut, float* sign
 	*signAge = (c->GetLastFrame() - r.signAt) / (float)FRAMES_PER_SEC;
 }
 
+// [AIR PLANT] batch18m: rich + T2 + holding at home -> a T1 air plant (opens air constructors and the T2 air plant)
+static float BarbAirEnvF(const char* key, float def)
+{
+	const char* v = getenv(key);
+	return ((v != nullptr) && (*v != 0)) ? (float)atof(v) : def;
+}
+static void BarbAirPlantTick(CCircuitAI* c)
+{
+	struct SAp { int next = 0, nextLog = 0, lastOrder = -1000000, lastOrder2 = -1000000; };  // batch18m3: lastOrder2 = T2
+
+	static std::map<int, SAp> barbAp;
+	SAp& s = barbAp[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	if ((frame < s.next) || BarbOffEM(c, "BARB_NO_AIR_PLANT")) {
+		return;
+	}
+	s.next = frame + FRAMES_PER_SEC * 5;
+	CFactoryManager* facMgr = c->GetFactoryManager();
+	int airPlants = 0;
+	int t1AirDone = 0, t2AirAny = 0;  // batch18m3
+	bool hasT2 = false;
+
+	std::set<CCircuitDef*> builders;
+	for (const auto& kv : c->GetTeamUnits()) {
+		CCircuitDef* cd = kv.second->GetCircuitDef();
+		if (cd->IsMobile()) {
+			if (cd->IsBuilder()) {
+				builders.insert(cd);
+			}
+			continue;
+		}
+		if (facMgr->GetFactoryDef(cd) == nullptr) {
+			continue;
+		}
+		if (cd->GetMobileId() < 0) {
+			++airPlants;  // built or being built
+			if (!BarbIsT1(c, facMgr, cd)) {
+				++t2AirAny;  // batch18m3
+			} else if (!kv.second->GetUnit()->IsBeingBuilt()) {
+				++t1AirDone;
+			}
+		} else if (!kv.second->GetUnit()->IsBeingBuilt() && !BarbIsT1(c, facMgr, cd)) {
+			hasT2 = true;
+		}
+	}
+	for (const IBuilderTask* t : c->GetBuilderManager()->GetTasks(IBuilderTask::BuildType::FACTORY)) {
+		if ((t->GetBuildDef() != nullptr) && (t->GetBuildDef()->GetMobileId() < 0)) {
+			++airPlants;  // queued
+			if (!BarbIsT1(c, facMgr, t->GetBuildDef())) {
+				++t2AirAny;  // batch18m3
+			}
+		}
+
+	}
+	const float income = c->GetEconomyManager()->GetAvgMetalIncome();
+	const CCombatTask::SHomeReserve hs = CCombatTask::GetHomeReserve(c);
+	const bool holding = !hs.rebuild && ((hs.threat < 150.f) || (hs.threat <= hs.army));
+	const bool timeOk = frame >= FRAMES_PER_SEC * 60 * BarbAirEnvF("BARB_AIR_PLANT_MIN", 12.f);
+	const bool incOk = income >= BarbAirEnvF("BARB_AIR_PLANT_INC", 30.f);  // batch18n (18m4): was 40
+
+	const bool paceOk = frame - s.lastOrder >= FRAMES_PER_SEC * 300;
+	const bool go = (airPlants == 0) && timeOk && hasT2 && incOk && holding && paceOk;
+	if ((frame >= s.nextLog) || go) {  // test-only - REMOVE BEFORE UPSTREAM
+		s.nextLog = frame + FRAMES_PER_SEC * 30;
+		c->LOG("[AIR PLANT] ai=%d t=%d:%02d airPlants=%d (t1done=%d t2Air=%d) time=%d t2=%d income=%.0f(%d) holding=%d (threat=%.0f army=%.0f rebuild=%d) pace=%d -> %s",
+				c->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60, airPlants, t1AirDone, t2AirAny, timeOk ? 1 : 0, hasT2 ? 1 : 0, income, incOk ? 1 : 0,
+
+				holding ? 1 : 0, hs.threat, hs.army, hs.rebuild ? 1 : 0, paceOk ? 1 : 0, go ? "ORDER" : "wait");
+	}
+	if ((t1AirDone > 0) && (t2AirAny == 0) && incOk && holding && (frame - s.lastOrder2 >= FRAMES_PER_SEC * 240)) {  // batch18m3 T2 air
+		CCircuitDef* plant2 = nullptr;  // cheapest land T2 air plant one of our builders can make
+		for (CCircuitDef& d : c->GetCircuitDefs()) {
+			if (d.IsMobile() || (d.GetMobileId() >= 0) || !d.IsAvailable(frame) || (facMgr->GetFactoryDef(&d) == nullptr)
+				|| (d.GetDef()->GetMinWaterDepth() > 0.f) || BarbIsT1(c, facMgr, &d)
+				|| ((plant2 != nullptr) && (d.GetCostM() >= plant2->GetCostM())))
+			{
+				continue;
+			}
+			for (CCircuitDef* b : builders) {
+				if (b->CanBuild(&d)) {
+					plant2 = &d;
+					break;
+				}
+			}
+		}
+		if (plant2 != nullptr) {
+			const AIFloat3& base2 = c->GetSetupManager()->GetBasePos();
+			CCircuitDef* repr2 = facMgr->GetRepresenter(plant2);
+			c->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::HIGH, plant2, base2, (repr2 != nullptr) ? repr2 : plant2));
+			s.lastOrder2 = frame;
+			c->LOG("[AIR PLANT] ai=%d t=%d:%02d ORDERED T2 %s (income %.0f)", c->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60,
+					plant2->GetDef()->GetName(), income);
+		}
+	}
+	if (!go) {
+		return;
+	}
+	CCircuitDef* plant = nullptr;  // cheapest land T1 air plant one of our builders can make
+
+	for (CCircuitDef& d : c->GetCircuitDefs()) {
+		if (d.IsMobile() || (d.GetMobileId() >= 0) || !d.IsAvailable(frame) || (facMgr->GetFactoryDef(&d) == nullptr)
+			|| (d.GetDef()->GetMinWaterDepth() > 0.f) || !BarbIsT1(c, facMgr, &d)
+			|| ((plant != nullptr) && (d.GetCostM() >= plant->GetCostM())))
+		{
+			continue;
+		}
+		for (CCircuitDef* b : builders) {
+			if (b->CanBuild(&d)) {
+				plant = &d;
+				break;
+			}
+		}
+	}
+	if (plant == nullptr) {
+		c->LOG("[AIR PLANT] ai=%d t=%d:%02d no T1 air plant our builders can make", c->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60);
+		s.lastOrder = frame;
+		return;
+	}
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	const AIFloat3 centre(c->GetMap()->GetWidth() * SQUARE_SIZE * 0.5f, 0.f, c->GetMap()->GetHeight() * SQUARE_SIZE * 0.5f);
+	AIFloat3 away = base - centre;
+	away.y = 0.f;
+	const float len = std::sqrt(away.x * away.x + away.z * away.z);
+	AIFloat3 pos = base;
+	if (len > 1.f) {
+		pos.x += away.x / len * 350.f;  // behind the base, away from the map centre
+		pos.z += away.z / len * 350.f;
+	}
+	CCircuitDef* repr = facMgr->GetRepresenter(plant);
+	c->GetBuilderManager()->Enqueue(TaskB::Factory(IBuilderTask::Priority::HIGH, plant, pos, (repr != nullptr) ? repr : plant));
+	s.lastOrder = frame;
+	c->LOG("[AIR PLANT] ai=%d t=%d:%02d ORDERED %s at %.0f,%.0f (income %.0f)", c->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60,
+			plant->GetDef()->GetName(), pos.x, pos.z, income);
+}
+
 // [AIR ENDGAME] Rich AI, T2, safe home, nearest known enemy far away: the game is in its final phase -> air.
 bool CEnemyManager::IsAirEndgame() const
 {
+
 	SBarbAirEnd& s = barbAirEnd[circuit->GetSkirmishAIId()];
 	const int frame = circuit->GetLastFrame();
 	if (frame - s.frame < FRAMES_PER_SEC * 10) {
@@ -977,6 +1113,8 @@ bool CEnemyManager::IsAirEndgame() const
 	const bool v2 = !BarbOffEM(circuit, "BARB_NO_AIREND_V2");  // batch16 [AIR END v2]
 	const bool barbForce = v2 && BarbOffEM(circuit, "BARB_FORCE_AIREND");  // batch16m test bench: forced on
 	BarbAirTick(circuit);  // batch17o5b [AIR RESPONSE] defend mode + plant, independent of the endgame
+	BarbAirPlantTick(circuit);  // batch18m [AIR PLANT]
+
 	BarbNukeTick(circuit);  // batch17u [NUKE PKG] anti-nuke / shield / silo
 	const char* barbAirAIv = getenv("BARB_AIR_AI");  // batch17o5b test switch: this AI counts as ahead
 	const bool barbAirAI = (barbAirAIv != nullptr) && (atoi(barbAirAIv) == circuit->GetSkirmishAIId());
@@ -1221,7 +1359,23 @@ bool CEnemyManager::IsAirEndgamePause() const
 // [AIR ENDGAME] unchanged before the endgame; in the endgame air is used whatever the enemy anti-air
 bool CEnemyManager::IsAirValid() const
 {
-	return (GetEnemyThreat(ROLE_TYPE(AA)) <= maxAAThreat) || IsAirEndgame();
+	// [AIR VALID FFA] batch18m2: the anti-air threat is summed over all enemies - compare it per enemy team
+	const float aa = GetEnemyThreat(ROLE_TYPE(AA));
+	const int teams = std::max(1, circuit->GetEnemyTeamSize());
+	const bool ffa = !BarbOffEM(circuit, "BARB_NO_AIR_VALID_FFA");
+	const float limit = maxAAThreat * (ffa ? (float)teams : 1.f);
+	const bool valid = (aa <= limit) || IsAirEndgame();
+	static std::map<int, int> barbAvLog;  // test-only - REMOVE BEFORE UPSTREAM
+	const int frame = circuit->GetLastFrame();
+	int& nl = barbAvLog[circuit->GetSkirmishAIId()];
+	if (frame >= nl) {
+		nl = frame + FRAMES_PER_SEC * 30;
+		circuit->LOG("[AIR VALID] ai=%d t=%d:%02d enemyAA=%.0f limit=%.0f (%.0f x %d teams) oldValid=%d valid=%d",
+				circuit->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60, aa, limit, maxAAThreat, ffa ? teams : 1,
+				(aa <= maxAAThreat) ? 1 : 0, valid ? 1 : 0);
+	}
+	return valid;
 }
+
 
 } // namespace circuit

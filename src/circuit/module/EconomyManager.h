@@ -104,6 +104,8 @@ public:
 	bool IsEnergyFull() const { return isEnergyFull; }
 //	bool IsEnergyRequired() const { return isEnergyRequired; }
 	void ClearEnergyRequired() { isEnergyRequired = false; }
+	static void BarbESrc(int ai, int src);  // [EGATE] batch18i test-only - REMOVE BEFORE UPSTREAM
+
 	bool IsExcessed() const { return metalProduced > metalUsed; }
 	int GetBuildDelay() const { return buildDelay; }
 
@@ -126,6 +128,10 @@ public:
 
 	IBuilderTask* MakeEconomyTasks(const springai::AIFloat3& position, CCircuitUnit* unit);
 	IBuilderTask* UpdateMetalTasks(const springai::AIFloat3& position, CCircuitUnit* unit);
+	IBuilderTask* BarbConvEarly(CCircuitUnit* unit);
+	IBuilderTask* BarbHomeSpots(CCircuitUnit* unit);  // batch18o [OWN FIVE] + [CONTEST ONE]
+  // batch18g4 [CONV EARLY] - REMOVE BEFORE UPSTREAM
+
 	IBuilderTask* UpdateReclaimTasks(const springai::AIFloat3& position, CCircuitUnit* unit, bool isNear = true);
 	IBuilderTask* UpdateEnergyTasks(const springai::AIFloat3& position, CCircuitUnit* unit = nullptr);
 	IBuilderTask* UpdateGeoTasks(const springai::AIFloat3& position, CCircuitUnit* unit = nullptr);

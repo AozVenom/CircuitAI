@@ -27,6 +27,7 @@
 
 #include "OOAICallback.h"
 #include "AISCommands.h"
+#include <cstdlib>  // batch18a
 #include "unit/enemy/EnemyManager.h"  // batch17A [ATTACK DECIDE]
 #include "Log.h"  // batch17A
 #include <map>  // batch17A
@@ -401,7 +402,7 @@ void CDefendTask::Update()
 	/*
 	 * Promote task if possible
 	 */
-	if (updCount % 32 == 1) {
+	if ((updCount % 32 == 1) && (getenv("BARB_HOLD_ARMY") == nullptr)) {  // batch18a: BARB_HOLD_ARMY keeps armies home
 		CMilitaryManager* militaryMgr = static_cast<CMilitaryManager*>(manager);
 		const bool barbGo = (attackPower < maxPower) && militaryMgr->GetTasks(check).empty()  // batch17A [ATTACK DECIDE]
 				&& (promote == IFighterTask::FightType::ATTACK)

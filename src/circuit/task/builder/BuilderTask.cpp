@@ -28,6 +28,8 @@
 #include "util/Utils.h"
 
 #include "spring/SpringCallback.h"
+#include "Log.h"  // batch18o2 [T2 KEEP] LOG needs the full springai::Log
+
 #include "spring/SpringMap.h"
 
 #include "AISCommands.h"
@@ -35,6 +37,45 @@
 namespace circuit {
 
 using namespace springai;
+
+// batch18o2 [T2 KEEP] a factory order over 1000 metal (a T2 lab) is not dropped for an income dip, for an "unsafe"
+// path when the site is at home, or for the idle timeout once its frame stands. Switch: BARB_NO_T2_KEEP.
+bool BarbT2Keep(const IBuilderTask* t, bool atHomeOnly, const char* why)
+{
+	if ((t->GetBuildType() != IBuilderTask::BuildType::FACTORY) || (t->GetBuildDef() == nullptr) || (t->GetBuildDef()->GetCostM() <= 1000.f)) {
+		return false;
+	}
+	CCircuitAI* c = t->GetManager()->GetCircuit();
+	const char* v = getenv("BARB_NO_T2_KEEP");  // [PER-AI SWITCH] =1 all AIs, =ai0,ai2 those AIs - REMOVE BEFORE UPSTREAM
+	if (v != nullptr) {
+		if (strncmp(v, "ai", 2) != 0) {
+			return false;
+		}
+		const std::string list = std::string(",") + v + ",";
+		if (list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos) {
+			return false;
+		}
+	}
+	const AIFloat3& p = t->GetPosition();
+	const AIFloat3 start = c->GetSetupManager()->GetStartPos();
+	if (atHomeOnly) {
+		const char* r = getenv("BARB_T2_KEEP_R");
+		if (!geom::is_valid(p) || (p.distance2D(start) > (((r != nullptr) && (*r != 0)) ? (float)atof(r) : 1150.f))) {
+			return false;
+		}
+	}
+	static std::map<int, int> nextLog;
+	const int frame = c->GetLastFrame();
+	int& nl = nextLog[c->GetSkirmishAIId()];
+	if (frame >= nl) {
+		nl = frame + FRAMES_PER_SEC * 30;
+		c->LOG("[T2 KEEP] ai=%d t=%d:%02d kept %s at %.0f,%.0f (%.0f from start) started=%d builders=%d despite %s",
+				c->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60, t->GetBuildDef()->GetDef()->GetName(), p.x, p.z,
+				p.distance2D(start), (t->GetTarget() != nullptr) ? 1 : 0, (int)t->GetAssignees().size(), why);  // test-only - REMOVE BEFORE UPSTREAM
+	}
+	return true;
+}
+
 
 IBuilderTask::BuildName IBuilderTask::buildNames = {
 	{"factory", IBuilderTask::BuildType::FACTORY},
@@ -317,8 +358,10 @@ void IBuilderTask::OnUnitIdle(CCircuitUnit* unit)
 	} else if (buildFails <= TASK_RETRIES) {
 		RemoveAssignee(unit);
 	} else if (target == nullptr) {
+		{ extern const char* barbAbortWhy; barbAbortWhy = "build-fails"; }  // batch18o [FAC ABORT]
 		manager->AbortTask(this);
-		manager->GetCircuit()->GetTerrainManager()->AddBlocker(buildDef, buildPos, facing);  // FIXME: Remove blocker on timer? Or when air con appears
+		manager->GetCircuit()->GetTerrainManager()->AddBlocker
+(buildDef, buildPos, facing);  // FIXME: Remove blocker on timer? Or when air con appears
 	}
 }
 
@@ -339,7 +382,9 @@ void IBuilderTask::OnUnitDamaged(CCircuitUnit* unit, CEnemyInfo* attacker)
 	manager->AssignTask(unit, task);
 
 	if (canAutoAbort && (target == nullptr)) {
+		{ extern const char* barbAbortWhy; barbAbortWhy = "builder-hit"; }  // batch18o [FAC ABORT]
 		manager->AbortTask(this);  // Doesn't call RemoveAssignee
+
 	}
 }
 
@@ -348,7 +393,9 @@ void IBuilderTask::OnUnitDestroyed(CCircuitUnit* unit, CEnemyInfo* attacker)
 	RemoveAssignee(unit);
 	// NOTE: AbortTask usually does not call RemoveAssignee for each unit
 	if (canAutoAbort && ((target == nullptr) || units.empty()) && !unit->IsMorphing()) {
+		{ extern const char* barbAbortWhy; barbAbortWhy = "builder-died"; }  // batch18o [FAC ABORT]
 		manager->AbortTask(this);
+
 	}
 }
 
@@ -453,11 +500,15 @@ bool IBuilderTask::Reevaluate(CCircuitUnit* unit)
 	if (canAutoAbort
 		&& (target == nullptr)
 		&& (cost.metal > 1000.f)
+		&& !BarbT2Keep(this, false, "income-dip")  // batch18o2 [T2 KEEP]
+
 		&& (((ecoMgr->GetAvgMetalIncome() < savedIncome.metal * 0.6f) && (ecoMgr->GetAvgMetalIncome() * 2.0f < ecoMgr->GetMetalPull()))
 			|| ((ecoMgr->GetAvgEnergyIncome() < savedIncome.energy * 0.6f) && (ecoMgr->GetAvgEnergyIncome() * 2.0f < ecoMgr->GetEnergyPull())))
 		)
 	{
+		{ extern const char* barbAbortWhy; barbAbortWhy = "income-dip"; }  // batch18o [FAC ABORT]
 		manager->AbortTask(this);
+
 		return false;
 	}
 
@@ -552,9 +603,13 @@ void IBuilderTask::UpdatePath(CCircuitUnit* unit)
 	const float range = cdef->GetBuildDistance();
 	const AIFloat3& endPos = GetPosition();
 	if (canAutoAbort && (target == nullptr)
-		&& !circuit->GetTerrainManager()->CanReachAtSafe(unit, endPos, range, cdef->GetPower()))
+		&& !circuit->GetTerrainManager()->CanReachAtSafe(unit, endPos, range, cdef->GetPower())
+		&& !BarbT2Keep(this, true, "unsafe-path"))  // batch18o2 [T2 KEEP]
 	{
+
+		{ extern const char* barbAbortWhy; barbAbortWhy = "unsafe-path"; }  // batch18o [FAC ABORT]
 		manager->AbortTask(this);
+
 		return;
 	}
 

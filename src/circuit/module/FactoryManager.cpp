@@ -45,6 +45,10 @@
 #include "AISCommands.h"
 #include "Feature.h"
 #include "Log.h"
+#include "map/MapManager.h"  // batch18p [OPENING]
+#include "unit/enemy/EnemyUnit.h"  // batch18p
+#include "terrain/TerrainData.h"  // batch18p
+
 
 namespace circuit {
 float BarbAirReturn(CCircuitAI* c, int* n);  // CircuitAI.cpp batch17g [AIR THROTTLE]
@@ -93,11 +97,39 @@ static bool BarbScoutBlocked(CCircuitAI* circuit, CCircuitDef* bd)
 }
 // [HEAVY CORE] the first 2 combat units are heavies: they anchor the early defence (A/B: BARB_NO_HEAVY_CORE)
 static std::map<const CCircuitAI*, int> barbHeaviesOrdered;
+// [HEAVY SHARE] batch18j: keep a share of heavies in the early army (A/B: BARB_NO_HEAVY_SHARE)
+static std::map<const CCircuitAI*, int> barbHvAll;  // heavies ordered (forced or from the mix)
+static std::map<const CCircuitAI*, int> barbCbAll;  // combat units ordered
+static float BarbHvEnv(const char* key, float def)
+{
+	const char* v = getenv(key);
+	return ((v != nullptr) && (*v != 0)) ? (float)atof(v) : def;
+}
+static bool BarbHeavyShareOn(CCircuitAI* circuit)
+{
+	return !BarbOff(circuit, "BARB_NO_HEAVY_SHARE") && !BarbOff(circuit, "BARB_NO_HEAVY_CORE")
+		&& (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * BarbHvEnv("BARB_HEAVY_MIN", 10.f));
+}
+static std::map<const CCircuitAI*, bool> barbMixShort;  // batch18j2: this factory's mix is short of heavies
+static bool BarbHeavyShareDue(CCircuitAI* circuit)
+{
+	const auto ms = barbMixShort.find(circuit);
+	if ((ms != barbMixShort.end()) && !ms->second && (BarbHvEnv("BARB_HEAVY_SHARE_ALWAYS", 0.f) <= 0.f)) {
+		return false;  // batch18j2: the mix already brings enough heavies
+	}
+	return BarbHeavyShareOn(circuit)
+
+		&& ((float)barbHvAll[circuit] < BarbHvEnv("BARB_HEAVY_SHARE", 0.33f) * (float)(barbCbAll[circuit] + 1));
+}
 static bool BarbHeavyCoreWanted(CCircuitAI* circuit)
 {
+	if (BarbHeavyShareDue(circuit)) {  // batch18j
+		return true;
+	}
 	return (!BarbOff(circuit, "BARB_NO_HEAVY_CORE")) && (circuit->GetLastFrame() < FRAMES_PER_SEC * 60 * 10)
 		&& (barbHeaviesOrdered[circuit] < 2);
 }
+
 static bool BarbIsHeavyCandidate(CCircuitDef* bd)
 {
 	return bd->IsMobile() && bd->IsAttacker() && !bd->IsAbleToFly() && !bd->IsRoleBuilder() && !bd->IsRoleComm()
@@ -1141,20 +1173,236 @@ const CFactoryManager::SSideInfo& CFactoryManager::GetSideInfo() const
 	return sideInfos[circuit->GetSideId()];
 }
 
+// batch18p [OPENING] threat check + Steady / Eco plans (see batch18p.py for the rules)
+struct SBarbOpening {
+	int plan = -1;       // -1 undecided, 0 default, 1 steady, 2 eco
+	int phase = 0;       // 1 hold at 2 constructors, 2 mixing, 3 done
+	int armyUnits = 0;   // combat units now (last check)
+	int conMark = 0;     // combat units when the last forced constructor was made
+	int forced = 0;
+	int nextLog = 0;
+	bool tentative = false;  // batch18p2 Steady because nothing is known yet; re-checked
+	std::set<int> armySeen;  // batch18p3 every combat unit id seen (units built, not alive)
+
+	int nextCheck = 0;
+	float peakThreat = 0.f;  // batch18p4 strongest armed force seen near base in the last 2 min
+	int peakFrame = 0;
+};
+
+static std::map<int, SBarbOpening> barbOpen;
+
+static int barbOpenForce = 0;  // set while DefaultMakeTask asks UpdateBuildPower for a forced constructor
+
+static float BarbOpenEnv(const char* k, float d)
+{
+	const char* v = getenv(k);
+	return ((v != nullptr) && (*v != 0)) ? (float)atof(v) : d;
+}
+
+// 1: make a constructor now, -1: hold constructors, 0: default rules
+static int BarbOpeningWant(CCircuitAI* c, CCircuitUnit* fac)
+{
+	const bool barbOpenOn = BarbOff(c, "BARB_OPENING") || (getenv("BARB_OPENING_FORCE") != nullptr);  // batch18r opt-in
+	if (!barbOpenOn || BarbOff(c, "BARB_NO_OPENING") || (fac->GetCircuitDef()->GetMobileId() < 0)) {
+
+		return 0;  // off, or an air plant
+	}
+	SBarbOpening& s = barbOpen[c->GetSkirmishAIId()];
+	const int frame = c->GetLastFrame();
+	const int ai = c->GetSkirmishAIId();
+	const AIFloat3& basePos = c->GetSetupManager()->GetBasePos();
+	if ((s.plan < 0) || (s.tentative && (frame >= s.nextCheck))) {  // batch18p2 re-check while tentative
+		if ((s.plan < 0) && (frame < FRAMES_PER_SEC * (int)BarbOpenEnv("BARB_OPENING_DECIDE_SEC", 150.f))) {
+			return 0;
+		}
+		const bool first = (s.plan < 0);
+		s.nextCheck = frame + FRAMES_PER_SEC * 30;
+
+		CCircuitDef* groundDef = nullptr;  // the commander walks like our ground units
+		for (const auto& kv : c->GetTeamUnits()) {
+			if (kv.second->GetCircuitDef()->IsRoleComm()) {
+				groundDef = kv.second->GetCircuitDef();
+				break;
+			}
+		}
+		CTerrainManager* terrainMgr = c->GetTerrainManager();
+		terrain::SArea* area = (groundDef != nullptr) ? terrainMgr->GetCurrentMapArea(groundDef, basePos).first : nullptr;
+		const float areaPct = (area != nullptr) ? area->percentOfMap : 100.f;
+		const float rivalR = BarbOpenEnv("BARB_OPENING_R", 2500.f);
+		std::set<int> rivals;
+		float pressure = 0.f;
+		for (const auto& ekv : c->GetMapManager()->GetHostileUnits()) {
+			const CEnemyUnit* e = ekv.second;
+			if (e->IsHidden()) continue;
+			const CCircuitDef* ed = e->GetCircuitDef();
+			if ((ed != nullptr) && ed->IsAbleToFly()) continue;
+			const AIFloat3& ep = e->GetPos();
+			const float sq = ep.SqDistance2D(basePos);
+			if (sq > SQUARE(rivalR)) continue;
+			if ((area != nullptr) && !terrainMgr->CanMobileReachAt(area, ep, 0.f)) continue;  // across water: not an early threat
+			rivals.insert(e->GetAllyTeam());
+			if ((sq < SQUARE(1000.f)) && e->IsInRadarOrLOS() && ((ed == nullptr) || (ed->IsMobile() && ed->IsAttacker()))) {
+				pressure += (ed != nullptr) ? std::max(e->GetCost(), 1.f) : 50.f;
+			}
+		}
+		const bool congested = ((int)rivals.size() >= 2) || (pressure >= 150.f);
+		const bool isolated = rivals.empty() && (areaPct < BarbOpenEnv("BARB_OPENING_ISLAND", 20.f));
+		const bool confirmTime = frame >= FRAMES_PER_SEC * (int)BarbOpenEnv("BARB_OPENING_CONFIRM_SEC", 360.f);
+		const int oldPlan = s.plan;
+		const bool wasTentative = s.tentative;
+		const char* cls;
+		if (congested) {
+			cls = "congested";
+			s.plan = 1;
+			s.tentative = false;
+		} else if (isolated) {
+			cls = "isolated";
+			s.plan = 2;
+			s.tentative = false;
+		} else if (confirmTime) {
+			cls = "room";
+			s.plan = 0;
+			s.tentative = false;
+		} else {
+			cls = "unknown";  // nothing proven yet: cautious
+			s.plan = 1;
+			s.tentative = true;
+		}
+		const char* force = getenv("BARB_OPENING_FORCE");
+		if (force != nullptr) {
+			s.plan = (strcmp(force, "steady") == 0) ? 1 : (strcmp(force, "eco") == 0) ? 2 : 0;
+			s.tentative = false;
+		}
+		if (first) {
+			s.phase = (s.plan > 0) ? 1 : 3;
+		} else if (s.plan == 0) {
+			s.phase = 3;  // room confirmed: default rules
+		} else if (oldPlan != s.plan) {
+			s.phase = 1;
+		}
+		if (first || (oldPlan != s.plan) || (wasTentative && !s.tentative)) {
+			c->LOG("[OPENING] ai=%d t=%d:%02d class=%s plan=%s%s rivals=%d area=%.0f%% pressure=%.0f%s",
+					ai, frame / 1800, (frame / 30) % 60, cls, (s.plan == 1) ? "steady" : (s.plan == 2) ? "eco" : "default",
+					s.tentative ? " (tentative)" : "", (int)rivals.size(), areaPct, pressure,
+					(force != nullptr) ? " (forced)" : "");  // test-only - REMOVE BEFORE UPSTREAM
+		}
+	}
+
+	if ((s.plan <= 0) || (s.phase >= 3)) {
+		return 0;
+	}
+	const bool eco = (s.plan == 2);
+	int cons = 0, army = 0;
+	for (const auto& kv : c->GetTeamUnits()) {
+		const CCircuitDef* d = kv.second->GetCircuitDef();
+		if (!d->IsMobile() || d->IsRoleComm() || d->IsAbleToFly()) continue;
+		if (d->IsBuilder()) {
+			++cons;
+		} else if (d->IsAttacker()) {
+			++army;
+			s.armySeen.insert(kv.first);  // batch18p3
+		}
+	}
+	const int built = (int)s.armySeen.size();  // batch18p3 combat units built so far
+	s.armyUnits = built;
+
+	const float armyCost = c->GetMilitaryManager()->GetArmyCost();
+	const int target = (int)BarbOpenEnv(eco ? "BARB_ECO_CONS" : "BARB_STEADY_CONS", eco ? 12.f : 10.f);
+	const bool t2 = c->GetFactoryManager()->GetNoT1FacCount() > 0;
+	const bool late = frame >= FRAMES_PER_SEC * 60 * (int)BarbOpenEnv("BARB_OPENING_END_MIN", 15.f);
+	if (t2 || late || (cons >= target)) {
+		s.phase = 3;
+		c->LOG("[OPENING] ai=%d t=%d:%02d %s done (%s): constructors=%d army=%.0f forced=%d", ai, frame / 1800, (frame / 30) % 60,
+				eco ? "eco" : "steady", t2 ? "T2" : late ? "time" : "target", cons, armyCost, s.forced);  // test-only - REMOVE BEFORE UPSTREAM
+		return 0;
+	}
+	float pressure = 0.f;   // batch18p4 armed enemies within 1500 of base
+	float enemyNear = 0.f;  // batch18p4 ... within 600
+	for (const auto& ekv : c->GetMapManager()->GetHostileUnits()) {
+		const CEnemyUnit* e = ekv.second;
+		if (e->IsHidden() || !e->IsInRadarOrLOS()) continue;
+		const CCircuitDef* ed = e->GetCircuitDef();
+		if ((ed != nullptr) && (!ed->IsMobile() || !ed->IsAttacker() || ed->IsAbleToFly())) continue;
+		const float sq = e->GetPos().SqDistance2D(basePos);
+		const float ec = (ed != nullptr) ? std::max(e->GetCost(), 1.f) : 50.f;
+		if (sq < SQUARE(1500.f)) {
+			pressure += ec;
+		}
+		if (sq < SQUARE(600.f)) {
+			enemyNear += ec;
+		}
+	}
+	float ownNear = 0.f;  // batch18p4 our armed units and defences within 600 of base
+	for (const auto& kv : c->GetTeamUnits()) {
+		const CCircuitDef* d = kv.second->GetCircuitDef();
+		if (d->IsRoleComm() || !d->IsAttacker() || d->IsAbleToFly() || !kv.second->IsFinished()) continue;
+		if (kv.second->GetPos(frame).SqDistance2D(basePos) < SQUARE(600.f)) {
+			ownNear += d->GetCostM();
+		}
+	}
+	if ((pressure >= s.peakThreat) || (frame - s.peakFrame > FRAMES_PER_SEC * 120)) {
+		s.peakThreat = pressure;
+		s.peakFrame = frame;
+	}
+	const bool danger = (enemyNear >= 100.f) && (enemyNear > ownNear);
+	const float floorArmy = BarbOpenEnv(eco ? "BARB_ECO_ARMY" : "BARB_STEADY_ARMY", eco ? 200.f : 300.f);
+	const float secure = std::max(floorArmy, std::min(s.peakThreat, BarbOpenEnv("BARB_STEADY_ARMY_MAX", 1200.f)));
+	const int mix = (int)BarbOpenEnv(eco ? "BARB_ECO_MIX" : "BARB_STEADY_MIX", eco ? 1.f : 2.f);
+	const bool holdOver = frame >= FRAMES_PER_SEC * (int)BarbOpenEnv(eco ? "BARB_ECO_HOLD_SEC" : "BARB_STEADY_HOLD_SEC", eco ? 180.f : 270.f);
+	const bool secured = (armyCost >= secure) && !danger;
+	const bool outnumbered = (pressure >= 300.f) && (pressure > armyCost * BarbOpenEnv("BARB_STEADY_OUTNUMBER", 1.5f));  // batch18p5
+	const bool holdMax = frame >= FRAMES_PER_SEC * (int)BarbOpenEnv("BARB_STEADY_HOLD_MAX_SEC", 480.f);
+	if ((s.phase == 1) && (secured || (holdOver && !outnumbered) || holdMax)) {
+
+		s.phase = 2;
+		s.conMark = built - mix;  // the first mixed constructor comes right away
+		c->LOG("[OPENING] ai=%d t=%d:%02d %s front %s: army=%.0f need=%.0f units=%d constructors=%d near=%.0f/%.0f -> mixing",
+				ai, frame / 1800, (frame / 30) % 60, eco ? "eco" : "steady",
+				secured ? "secure" : ((holdOver && !outnumbered) ? "hold time up" : "hold max (outnumbered)"),
+
+				armyCost, secure, army, cons, enemyNear, ownNear);
+  // test-only - REMOVE BEFORE UPSTREAM
+	}
+	if (frame >= s.nextLog) {
+		s.nextLog = frame + FRAMES_PER_SEC * 60;
+		c->LOG("[OPENING] ai=%d t=%d:%02d %s phase=%d constructors=%d/%d army=%.0f units=%d built=%d pressure=%.0f forced=%d",
+				ai, frame / 1800, (frame / 30) % 60, eco ? "eco" : "steady", s.phase, cons, target, armyCost, army, built, pressure, s.forced);
+  // test-only - REMOVE BEFORE UPSTREAM
+	}
+	if (danger) {  // batch18p4 only a raid that outweighs what is at home pauses constructors
+		return (cons < 1) ? 1 : -1;
+	}
+
+	if (cons < 2) {
+		return 1;  // the first 2 constructors, sent off with their jobs
+	}
+	if (s.phase == 1) {
+		return -1;  // army until the front is secure
+	}
+	return (built - s.conMark >= mix) ? 1 : 0;  // mixing: one constructor per `mix` combat units built (batch18p3)
+
+}
+
 CRecruitTask* CFactoryManager::UpdateBuildPower(CCircuitUnit* unit, bool isActive)
 {
-	if (!CanEnqueueTask()) {
+	if (!CanEnqueueTask() && (barbOpenForce == 0)) {  // batch18p a forced constructor skips the queue cap
 		return nullptr;
 	}
+	if ((barbOpenForce == 0) && (BarbOpeningWant(circuit, unit) < 0)) {  // batch18p [OPENING] hold constructors
+		return nullptr;
+	}
+
 
 	CEconomyManager* economyMgr = circuit->GetEconomyManager();
 	const float metalIncome = std::min(economyMgr->GetAvgMetalIncome(), economyMgr->GetAvgEnergyIncome());
 	const int r = rand();
-	if ((circuit->GetBuilderManager()->GetBuildPower() >= metalIncome * bpRatio)
-		|| (isActive && (r >= RAND_MAX / 2)))
+	if ((barbOpenForce == 0)  // batch18p [OPENING] a forced constructor skips the income rule and the coin flip
+		&& ((circuit->GetBuilderManager()->GetBuildPower() >= metalIncome * bpRatio)
+			|| (isActive && (r >= RAND_MAX / 2))))
 	{
 		return nullptr;
 	}
+
 
 	auto it = factoryDefs.find(unit->GetCircuitDef()->GetId());
 	if (it == factoryDefs.end()) {
@@ -1202,6 +1450,21 @@ CRecruitTask* CFactoryManager::UpdateFirePower(CCircuitUnit* builder, bool isAct
 	}
 
 	CCircuitDef* buildDef = circuit->GetCircuitDef(result.id);
+	if ((buildDef != nullptr) && BarbIsHeavyCandidate(buildDef)) {  // [HEAVY SHARE] batch18j: count combat orders
+		const bool hv = (buildDef->GetHealth() >= 900.f);
+		++barbCbAll[circuit];
+		if (hv) {
+			++barbHvAll[circuit];
+		}
+		if (BarbHeavyShareOn(circuit)) {
+			const int f = circuit->GetLastFrame();
+			circuit->LOG("[HEAVY] ai=%d t=%d:%02d %s heavy=%d share=%d/%d mixShort=%d", circuit->GetSkirmishAIId(), f / 1800, (f / 30) % 60,
+					buildDef->GetDef()->GetName(), hv ? 1 : 0, barbHvAll[circuit], barbCbAll[circuit],
+					barbMixShort.count(circuit) ? (barbMixShort[circuit] ? 1 : 0) : -1);  // test-only - REMOVE BEFORE UPSTREAM; batch18j2
+
+		}
+	}
+
 	const AIFloat3& pos = builder->GetPos(circuit->GetLastFrame());
 	float radius = std::max(builder->GetCircuitDef()->GetMoveXSize(), builder->GetCircuitDef()->GetMoveZSize()) * SQUARE_SIZE / 2;
 	// FIXME CCircuitDef::RoleType <-> CRecruitTask::RecruitType relations
@@ -1469,7 +1732,9 @@ void CFactoryManager::DisableFactory(CCircuitUnit* unit)
 					if (hasBuilder) {
 						break;
 					} else if (task->GetTarget() == nullptr) {
+						{ extern const char* barbAbortWhy; barbAbortWhy = "no-builder-def"; }  // batch18o [FAC ABORT]
 						builderMgr->AbortTask(task);
+
 					}
 				}
 			}
@@ -1556,18 +1821,53 @@ IUnitTask* CFactoryManager::DefaultMakeTask(CCircuitUnit* unit)
 		task = CreateAssistTask(unit);
 
 	} else {
+		if (BarbOpeningWant(circuit, unit) > 0) {  // batch18p [OPENING] the plan's constructor goes ahead of queued orders
+			barbOpenForce = 1;
+			CRecruitTask* barbCon = UpdateBuildPower(unit, true);
+			barbOpenForce = 0;
+			if (barbCon != nullptr) {
+				SBarbOpening& bo = barbOpen[circuit->GetSkirmishAIId()];
+				bo.conMark = bo.armyUnits;
+				++bo.forced;
+				return barbCon;
+			}
+		}
+		if ((noT1FacCount > 0) && IsT1Factory(unit->GetCircuitDef())) {  // batch18o [RECON GATE] test-only - REMOVE BEFORE UPSTREAM
 
+			static std::map<int, int> barbGateNext;
+			const int fr = circuit->GetLastFrame();
+			int& gn = barbGateNext[unit->GetId()];
+			if (fr >= gn) {
+				gn = fr + FRAMES_PER_SEC * 60;
+				CEconomyManager* em = circuit->GetEconomyManager();
+				const bool ground = unit->GetCircuitDef()->GetMobileId() >= 0;
+				int fit = 0;
+				const char* fitName = "-";
+				for (const CRecruitTask* candy : factoryTasks) {
+					if (candy->CanAssignTo(unit)) {
+						if (fit++ == 0) {
+							fitName = candy->GetBuildDef()->GetDef()->GetName();
+						}
+					}
+				}
+				extern bool BarbProjectPause(CCircuitAI* c);
+				circuit->LOG("[RECON GATE] ai=%d t=%d:%02d %s queuedFit=%d (%s) project=%d airPause=%d mEmpty=%d inc=%.1f pull=%.1f tasks=%d/%d",
+						circuit->GetSkirmishAIId(), fr / 1800, (fr / 30) % 60, unit->GetCircuitDef()->GetDef()->GetName(), fit, fitName,
+						(ground && BarbProjectPause(circuit)) ? 1 : 0, (ground && circuit->GetEnemyManager()->IsAirEndgamePause()) ? 1 : 0,
+						em->IsMetalEmpty() ? 1 : 0, em->GetAvgMetalIncome(), em->GetMetalPull(), (int)factoryTasks.size(), (int)factories.size() * 2);
+			}
+		}
 		for (const CRecruitTask* candy : factoryTasks) {
 			if (candy->CanAssignTo(unit)) {
 				task = candy;
 				break;
 			}
 		}
-
 		if (task == nullptr) {
 			task = CreateFactoryTask(unit);
 		}
 	}
+
 
 	return const_cast<IUnitTask*>(task);  // if nullptr then continue to Wait (or Idle)
 }
@@ -1601,6 +1901,99 @@ IUnitTask* CFactoryManager::CreateFactoryTask(CCircuitUnit* unit)
 	if (task != nullptr) {
 		return task;
 	}
+
+	{  // [AIR FIRST] batch18m4 + [T1 RECON] batch18n
+		const int frame = circuit->GetLastFrame();
+		const bool isAirFac = unit->GetCircuitDef()->GetMobileId() < 0;
+		CEconomyManager* em = circuit->GetEconomyManager();
+		const bool mStall = em->IsMetalEmpty() && (em->GetAvgMetalIncome() * 1.2f < em->GetMetalPull());
+		auto envF = [](const char* k, float d) { const char* v = getenv(k); return ((v != nullptr) && (*v != 0)) ? (float)atof(v) : d; };
+		auto itF = factoryDefs.find(unit->GetCircuitDef()->GetId());
+		const bool barbReconFree = !isActive && !BarbOff(circuit, "BARB_NO_T1_RECON")  // batch18o2 recon skips the queue cap and the metal gate
+				&& (getenv("BARB_T1_RECON_STRICT") == nullptr);
+		if ((itF != factoryDefs.end()) && ((!mStall && CanEnqueueTask()) || barbReconFree)) {
+
+			const std::vector<CCircuitDef*>& bdefs = itF->second.buildDefs;
+			const AIFloat3& fpos = unit->GetPos(frame);
+			const float frad = std::max(unit->GetCircuitDef()->GetMoveXSize(), unit->GetCircuitDef()->GetMoveZSize()) * SQUARE_SIZE / 2;
+			int nFighter = 0;
+			if (isAirFac) {
+				for (const auto& kv : circuit->GetTeamUnits()) {
+					const CCircuitDef* cd = kv.second->GetCircuitDef();
+					if (cd->IsAbleToFly() && cd->IsRoleAA() && !cd->IsBuilder()) {
+						++nFighter;
+					}
+				}
+			}
+			auto isFighter = [](const CCircuitDef* bd) { return bd->IsMobile() && bd->IsAbleToFly() && bd->IsRoleAA() && !bd->IsBuilder(); };
+			if (isAirFac && !BarbOff(circuit, "BARB_NO_AIR_FIRST") && (nFighter < (int)envF("BARB_AIR_FIGHTERS_FIRST", 3.f))) {
+				CCircuitDef* fig = nullptr;  // cheapest fighter this plant makes
+				for (CCircuitDef* bd : bdefs) {
+					if (isFighter(bd) && bd->IsAvailable(frame) && ((fig == nullptr) || (bd->GetCostM() < fig->GetCostM()))) {
+						fig = bd;
+					}
+				}
+				if (fig != nullptr) {
+					circuit->LOG("[AIR FIRST] ai=%d t=%d:%02d %s builds %s (fighters %d)", circuit->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60,
+							unit->GetCircuitDef()->GetDef()->GetName(), fig->GetDef()->GetName(), nFighter);  // test-only - REMOVE BEFORE UPSTREAM
+					return Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::FIREPOWER, CRecruitTask::Priority::NORMAL, fig, fpos, frad));
+				}
+			}
+			static std::map<int, int> barbReconNext;  // factory unit id -> next frame
+			int& rn = barbReconNext[unit->GetId()];
+			if (!isActive && !BarbOff(circuit, "BARB_NO_T1_RECON") && (frame >= rn)) {
+				rn = frame + FRAMES_PER_SEC * (int)envF("BARB_T1_RECON_SEC", 45.f);
+				float w[4] = {35.f, 25.f, 35.f, 5.f};  // scout, rez, raider (fighter from air plants), radar/jammer
+				if (const char* mx = getenv("BARB_T1_RECON_MIX")) {
+					sscanf(mx, "%f,%f,%f,%f", &w[0], &w[1], &w[2], &w[3]);
+				}
+				std::vector<CCircuitDef*> cat[4];
+				for (CCircuitDef* bd : bdefs) {
+					if (!bd->IsMobile() || !bd->IsAvailable(frame)) {
+						continue;
+					}
+					if (bd->IsAbleToResurrect()) {
+						cat[1].push_back(bd);
+					} else if (bd->IsBuilder()) {
+						continue;
+					} else if (bd->IsRoleScout()) {
+						cat[0].push_back(bd);
+					} else if (isAirFac ? isFighter(bd) : (bd->IsRoleRaider() && bd->IsAttacker())) {
+						cat[2].push_back(bd);
+					} else if (bd->IsRoleSupport() && !bd->IsAttacker()) {
+						cat[3].push_back(bd);
+					}
+				}
+				float total = 0.f;
+				for (int i = 0; i < 4; ++i) {
+					total += cat[i].empty() ? 0.f : w[i];
+				}
+				if (total > 0.f) {
+					float dice = (float)rand() / RAND_MAX * total;
+					int ci = 0;
+					for (; ci < 3; ++ci) {
+						if (cat[ci].empty()) continue;
+						dice -= w[ci];
+						if (dice < 0.f) break;
+					}
+					while (cat[ci].empty() && (ci > 0)) --ci;
+					if (!cat[ci].empty()) {
+						CCircuitDef* pick = cat[ci][0];  // cheapest of the kind
+						for (CCircuitDef* bd : cat[ci]) {
+							if (bd->GetCostM() < pick->GetCostM()) {
+								pick = bd;
+							}
+						}
+						const char* cn[4] = {"scout", "rez", isAirFac ? "fighter" : "raider", "radar"};
+						circuit->LOG("[T1 RECON] ai=%d t=%d:%02d %s builds %s (%s)", circuit->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60,
+								unit->GetCircuitDef()->GetDef()->GetName(), pick->GetDef()->GetName(), cn[ci]);  // test-only - REMOVE BEFORE UPSTREAM
+						return Enqueue(TaskS::Recruit(CRecruitTask::RecruitType::FIREPOWER, CRecruitTask::Priority::LOW, pick, fpos, frad));
+					}
+				}
+			}
+		}
+	}
+
 
 	CEconomyManager* economyMgr = circuit->GetEconomyManager();
 	const bool isStalling = economyMgr->IsMetalEmpty() &&
@@ -1913,7 +2306,29 @@ CFactoryManager::SRecruitDef CFactoryManager::RequiredFireDef(CCircuitUnit* buil
 	}
 	CCircuitDef* buildDef = nullptr;
 	bool isResponse = false;
+	{  // [HEAVY SHARE] batch18j2: weight of heavies in this factory's current mix
+		float hw = 0.f, cw = 0.f;
+		for (unsigned i = 0; (i < facDef.buildDefs.size()) && (i < probs.size()); ++i) {
+			CCircuitDef* bd = facDef.buildDefs[i];
+			if ((probs[i] <= 0.f) || !BarbIsHeavyCandidate(bd)) {
+				continue;
+			}
+			cw += probs[i];
+			if (bd->GetHealth() >= 900.f) {
+				hw += probs[i];
+			}
+		}
+		barbMixShort[circuit] = (cw <= 0.f) || (hw < BarbHvEnv("BARB_HEAVY_SHARE", 0.33f) * cw);
+	}
 	std::tie(buildDef, isResponse) = GetLastRequiredDef(it->first, probs, isAvailableDef);
+	if ((buildDef != nullptr) && BarbHeavyShareDue(circuit) && BarbIsHeavyCandidate(buildDef)
+
+		&& (buildDef->GetHealth() < 900.f))
+	{
+		buildDef = nullptr;  // [HEAVY SHARE] batch18j: a heavy is due - do not continue a light batch first
+		isResponse = false;
+	}
+
 	if (barbStrikeMix && (buildDef != nullptr) && buildDef->IsRoleAA() && buildDef->IsAbleToFly()) {  // batch16g no fighter repeats
 		buildDef = nullptr;
 		isResponse = false;

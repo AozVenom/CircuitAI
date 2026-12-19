@@ -30,6 +30,12 @@ public:
 	// [SAFE RADIUS] Live per-AI radius around base for the commander's fights and build jobs.
 	// The anchor commander (closest to base) gets it; extra commanders get double.
 	static float GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit);
+	static bool IsCommQuiet(CCircuitAI* circuit);  // batch18d: no armed pressure at home for 2+ min
+	static float GetCommMexRadius(CCircuitAI* circuit);  // batch18d: 0 = off
+	static float GetHomeGroundRadius(CCircuitAI* circuit);  // batch18k [HOME GROUND]: 0 = off
+	static bool IsHomeGround(CCircuitAI* circuit, const springai::AIFloat3& pos, bool withMobile = false);  // batch18k(2): behind base, away from known enemy buildings
+
+
 	// [HOME RESERVE] How much army value should stay home right now, and why
 	struct SHomeReserve {
 		float target = 0.f, floorShare = 0.f, threat = 0.f, porc = 0.f, army = 0.f, income = 0.f, dev = 0.f;

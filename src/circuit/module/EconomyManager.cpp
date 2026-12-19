@@ -7,6 +7,8 @@
 
 #include "module/EconomyManager.h"
 #include <cstdlib>  // [REZ FIRST] getenv - REMOVE BEFORE UPSTREAM
+#include <cmath>  // batch18g [CONV EARLY]
+
 #include "module/BuilderManager.h"
 #include "module/FactoryManager.h"
 #include "module/MilitaryManager.h"
@@ -25,6 +27,8 @@
 #include "map/MapManager.h"  // [ECO RECOVER]
 #include "unit/enemy/EnemyUnit.h"  // [ECO RECOVER]
 #include "unit/enemy/EnemyManager.h"  // [AIR ENDGAME]
+#include "map/ThreatMap.h"  // batch18o [CONTEST ONE]
+
 #include "util/GameAttribute.h"
 #include "util/Utils.h"
 #include "util/Profiler.h"
@@ -43,6 +47,27 @@
 
 namespace circuit {
 
+// batch18b [BOX] build-order drill: why extractor tasks are (not) made - REMOVE BEFORE UPSTREAM
+struct SBarbBoMex {
+	int calls = 0, cantQ = 0, stallE = 0, up = 0, maxHit = 0, canUp = 0, made = 0, none = 0;
+	long pOpen = 0, pZone = 0, pRB = 0, pOk = 0;
+	long pUnreach = 0, pUnsafe = 0, pBlocked = 0, hUnreach = 0, hUnsafe = 0, hBlocked = 0;  // batch18q
+};
+
+static std::map<int, SBarbBoMex> barbBoMex;
+std::string BarbBoMexStats(int ai)
+{
+	SBarbBoMex& s = barbBoMex[ai];
+	char buf[256];
+	snprintf(buf, sizeof(buf), "calls=%d cantQ=%d stallE=%d up=%d maxHit=%d canUp=%d made=%d none=%d pOpen=%ld pZone=%ld pRB=%ld pOk=%ld"
+			" pUnreach=%ld pUnsafe=%ld pBlocked=%ld hUnreach=%ld hUnsafe=%ld hBlocked=%ld",  // batch18q
+			s.calls, s.cantQ, s.stallE, s.up, s.maxHit, s.canUp, s.made, s.none, s.pOpen, s.pZone, s.pRB, s.pOk,
+			s.pUnreach, s.pUnsafe, s.pBlocked, s.hUnreach, s.hUnsafe, s.hBlocked);
+
+	s = SBarbBoMex();
+	return std::string(buf);
+}
+
 // [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
 static bool BarbOff(const CCircuitAI* c, const char* name)
 {
@@ -57,9 +82,16 @@ static bool BarbOff(const CCircuitAI* c, const char* name)
 	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
 }
 
+static float BarbEnvF(const char* name, float def)  // batch18g4 drill settings - REMOVE BEFORE UPSTREAM
+{
+	const char* v = getenv(name);
+	return (v != nullptr) ? (float)atof(v) : def;
+}
+
 using namespace springai;
 
 #define PYLON_RANGE		500.0f
+
 
 const char* RES_NAME_METAL = "Metal";
 const char* RES_NAME_ENERGY = "Energy";
@@ -1119,25 +1151,471 @@ IBuilderTask* CEconomyManager::MakeEconomyTasks(const AIFloat3& position, CCircu
 	return task;
 }
 
+// batch18o [OWN FIVE] + [CONTEST ONE]
+struct SBarbSpots {
+	bool init = false;
+	std::vector<int> own;   // at the start, or behind it (away from the map centre): the safe spots
+	std::vector<int> cont;  // the rest within reach: side spots shared with a neighbour, forward/centre spots
+	int nextTick = 0;
+	int nextLog = 0;
+	int spot = -1;          // [CONTEST ONE] the spot being contested
+	int phase = 0;          // 0 ready, 1 trying, 2 holding, 3 backed off
+	int t0 = 0;
+	float failInc = 0.f;
+	float failArmy = 0.f;
+	bool failT2 = false;
+	int tries = 0;
+	int fails = 0;
+	std::map<int, int> unheld;  // batch18o3 safe spot -> frame it was first seen unbuilt
+};
+static std::map<int, SBarbSpots> barbSpots;
+
+
+static float BarbSpotEnv(const char* k, float d)
+{
+	const char* v = getenv(k);
+	return ((v != nullptr) && (*v != 0)) ? (float)atof(v) : d;
+}
+
+IBuilderTask* CEconomyManager::BarbHomeSpots(CCircuitUnit* unit)
+{
+	const bool ownOn = BarbOff(circuit, "BARB_OWN_FIVE") && !BarbOff(circuit, "BARB_NO_OWN_FIVE");  // batch18r opt-in (map-specific)
+
+	const bool conOn = !BarbOff(circuit, "BARB_NO_CONTEST_ONE");
+	if (unit->IsAttrBase()) {
+		return nullptr;  // batch18o2
+	}
+	const bool barbComm = unit->GetCircuitDef()->IsRoleComm();  // batch18o3 commander fallback for spots left unbuilt
+	if (barbComm && (!ownOn || BarbOff(circuit, "BARB_NO_OWN_COMM"))) {
+		return nullptr;
+	}
+
+	CMetalManager* metalMgr = circuit->GetMetalManager();
+
+	if ((!ownOn && !conOn) || (circuit->GetFactoryManager()->GetFactoryCount() == 0) || !metalMgr->HasMetalSpots()) {
+		return nullptr;  // the base (factory) comes first
+	}
+	const int frame = circuit->GetLastFrame();
+	const int ai = circuit->GetSkirmishAIId();
+	SBarbSpots& s = barbSpots[ai];
+	const CMetalData::Metals& spots = metalMgr->GetSpots();
+	const AIFloat3 start = circuit->GetSetupManager()->GetStartPos();
+	if (!s.init) {
+		s.init = true;
+		const float nearR = BarbSpotEnv("BARB_OWN_NEAR_R", 450.f);
+		const float homeR = BarbSpotEnv("BARB_OWN_R", 1150.f);
+		const float backCos = BarbSpotEnv("BARB_OWN_BACK_COS", -0.3f);
+		const AIFloat3 centre = CTerrainManager::GetTerrainCenter();
+		const float cx = centre.x - start.x;
+		const float cz = centre.z - start.z;
+		const float cl = sqrtf(cx * cx + cz * cz);
+		for (int i = 0; i < (int)spots.size(); ++i) {
+			const AIFloat3& p = spots[i].position;
+			const float dx = p.x - start.x;
+			const float dz = p.z - start.z;
+			const float d = sqrtf(dx * dx + dz * dz);
+			if (d > homeR) {
+				continue;
+			}
+			const float cosC = ((cl > 500.f) && (d > 1.f)) ? (dx * cx + dz * cz) / (d * cl) : 1.f;  // start at the centre: no "behind"
+			if ((d <= nearR) || (cosC <= backCos)) {
+				s.own.push_back(i);
+			} else {
+				s.cont.push_back(i);
+			}
+		}
+		circuit->LOG("[OWN FIVE] ai=%d start=%.0f,%.0f safe=%d contested=%d (near %.0f, reach %.0f, behind cos<=%.2f)",
+				ai, start.x, start.z, (int)s.own.size(), (int)s.cont.size(), nearR, homeR, backCos);
+	}
+	if ((frame < s.nextTick) || (unit->GetPos(frame).distance2D(start) > BarbSpotEnv("BARB_OWN_PULL_R", 2000.f))) {
+		return nullptr;  // batch18o2 a worker far out is not pulled back
+	}
+	s.nextTick = frame + FRAMES_PER_SEC * 3;
+
+
+	metalMgr->MarkAllyMexes();
+	CMap* map = circuit->GetMap();
+	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
+	const AIFloat3& upos = unit->GetPos(frame);
+	const float bdist = unit->GetCircuitDef()->GetBuildDistance();
+	auto held = [metalMgr](int i) { return !metalMgr->IsOpenSpot(i); };  // own extractor (or its frame) stands there
+	auto isEnemyNear = [this](const AIFloat3& p) {
+		for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+			const CEnemyUnit* e = ekv.second;
+			if (e->IsHidden() || !e->IsInRadarOrLOS()) {
+				continue;
+			}
+			const CCircuitDef* ed = e->GetCircuitDef();
+			if ((ed != nullptr) && !ed->IsAttacker()) {
+				continue;
+			}
+			if (e->GetPos().SqDistance2D(p) < SQUARE(500.f)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	auto buildDef = [this, map, terrainMgr, frame, unit, &spots](int i) -> CCircuitDef* {
+		const AIFloat3& p = spots[i].position;
+		for (CCircuitDef* mDef : metalDefs.GetBuildDefs(unit->GetCircuitDef())) {
+			if (mDef->IsAvailable(frame) && terrainMgr->CanBeBuiltAt(mDef, p) && map->IsPossibleToBuildAt(mDef->GetDef(), p, UNIT_NO_FACING)) {
+				return mDef;
+			}
+		}
+		return nullptr;  // an enemy extractor stands there, or it is blocked
+	};
+	CBuilderManager* builderMgr = circuit->GetBuilderManager();
+	const bool canLog = (frame >= s.nextLog);
+	if (canLog) {
+		s.nextLog = frame + FRAMES_PER_SEC * 60;
+	}
+
+	// batch18o2 a queued job for a safe spot that no worker is on (commander-held or orphaned)
+	auto barbFindMex = [builderMgr, &spots](int i) -> IBuilderTask* {
+		const AIFloat3& p = spots[i].position;
+		for (IBuilderTask* t : builderMgr->GetTasks(IBuilderTask::BuildType::MEX)) {
+			if (t->GetPosition().SqDistance2D(p) < SQUARE(48.f)) {
+				return t;
+			}
+		}
+		return nullptr;
+	};
+	auto barbManned = [](const IBuilderTask* t) {
+		for (CCircuitUnit* a : t->GetAssignees()) {
+			if (!a->GetCircuitDef()->IsRoleComm()) {
+				return true;
+			}
+		}
+		return false;
+	};
+	IBuilderTask* pickQ = nullptr;
+	float bestQ = std::numeric_limits<float>::max();
+	// [OWN FIVE]
+	int nHeld = 0, nQueued = 0, nBlocked = 0, nFree = 0, nDanger = 0;
+
+	int pick = -1;
+	CCircuitDef* pickDef = nullptr;
+	float best = std::numeric_limits<float>::max();
+	for (int i : s.own) {
+		if (held(i)) {
+			s.unheld.erase(i);  // batch18o3
+			++nHeld;
+			continue;
+		}
+		int& unheldSince = s.unheld[i];  // batch18o3
+		if (unheldSince == 0) {
+			unheldSince = frame;
+		}
+		const bool commOk = !barbComm || (frame - unheldSince >= FRAMES_PER_SEC * (int)BarbSpotEnv("BARB_OWN_COMM_SEC", 60.f));
+		if (!mexSpots[i].isOpen) {
+			++nQueued;
+			IBuilderTask* qt = barbFindMex(i);  // batch18o2
+			if ((qt != nullptr) && (barbComm ? commOk : !barbManned(qt)) && qt->CanAssignTo(unit) && !isEnemyNear(spots[i].position)
+
+				&& terrainMgr->CanReachAt(unit, spots[i].position, bdist))
+			{
+				const float dq = spots[i].position.SqDistance2D(upos);
+				if (dq < bestQ) {
+					bestQ = dq;
+					pickQ = qt;
+				}
+			}
+			continue;
+		}
+		CCircuitDef* mDef = buildDef(i);
+		if (mDef == nullptr) {
+			++nBlocked;
+			continue;
+		}
+
+		++nFree;
+		const AIFloat3& p = spots[i].position;
+		if (isEnemyNear(p)) {
+			++nDanger;
+			continue;
+		}
+		if (!commOk) {
+			continue;  // batch18o3 the commander only takes spots the workers left alone for a while
+		}
+		if (!terrainMgr->CanReachAt(unit, p, bdist)) {
+
+			continue;
+		}
+		const float d = p.SqDistance2D(upos);
+		if (d < best) {
+			best = d;
+			pick = i;
+			pickDef = mDef;
+		}
+	}
+	const bool ownDone = (nFree == 0) && (nQueued == 0);
+	if (canLog) {
+		circuit->LOG("[OWN FIVE] ai=%d t=%d:%02d held=%d/%d queued=%d free=%d (danger %d) enemyOrBlocked=%d | contest phase=%d spot=%d tries=%d fails=%d",
+				ai, frame / 1800, (frame / 30) % 60, nHeld, (int)s.own.size(), nQueued, nFree, nDanger, nBlocked,
+				s.phase, s.spot, s.tries, s.fails);  // test-only - REMOVE BEFORE UPSTREAM
+	}
+	if (ownOn && (pick >= 0)) {
+		const AIFloat3& p = spots[pick].position;
+		circuit->LOG("[OWN FIVE] ai=%d t=%d:%02d queue %s at %.0f,%.0f (%.0f from start) for %s, held %d/%d",
+				ai, frame / 1800, (frame / 30) % 60, pickDef->GetDef()->GetName(), p.x, p.z, p.distance2D(start),
+				unit->GetCircuitDef()->GetDef()->GetName(), nHeld, (int)s.own.size());  // test-only - REMOVE BEFORE UPSTREAM
+		return builderMgr->Enqueue(TaskB::Spot(IBuilderTask::BuildType::MEX, IBuilderTask::Priority::HIGH, pickDef, p, pick));
+	}
+	if (ownOn && (pickQ != nullptr)) {  // batch18o2
+		const AIFloat3& p = pickQ->GetPosition();
+		circuit->LOG("[OWN FIVE] ai=%d t=%d:%02d take over queued job at %.0f,%.0f (%.0f from start, %d on it) for %s",
+				ai, frame / 1800, (frame / 30) % 60, p.x, p.z, p.distance2D(start), (int)pickQ->GetAssignees().size(),
+				unit->GetCircuitDef()->GetDef()->GetName());  // test-only - REMOVE BEFORE UPSTREAM
+		return pickQ;
+	}
+
+	// [CONTEST ONE]
+
+	if (!conOn) {
+		return nullptr;
+	}
+	const float inc = GetAvgMetalIncome();
+	const float army = circuit->GetMilitaryManager()->GetArmyCost();
+	const bool t2 = circuit->GetFactoryManager()->GetNoT1FacCount() > 0;
+	auto fail = [&](const char* why) {
+		s.phase = 3;
+		s.t0 = frame;
+		s.failInc = inc;
+		s.failArmy = army;
+		s.failT2 = t2;
+		++s.fails;
+		circuit->LOG("[CONTEST ONE] ai=%d t=%d:%02d FAILED spot %d (%s) - back off until stronger: income %.1f army %.0f t2=%d",
+				ai, frame / 1800, (frame / 30) % 60, s.spot, why, inc, army, t2);  // test-only - REMOVE BEFORE UPSTREAM
+	};
+	if (s.phase == 1) {
+		if (held(s.spot)) {
+			s.phase = 2;
+			circuit->LOG("[CONTEST ONE] ai=%d t=%d:%02d HOLDING spot %d after %d s", ai, frame / 1800, (frame / 30) % 60,
+					s.spot, (frame - s.t0) / FRAMES_PER_SEC);  // test-only - REMOVE BEFORE UPSTREAM
+		} else if (mexSpots[s.spot].isOpen && (frame - s.t0 > FRAMES_PER_SEC * 10)) {
+			fail("job dropped");
+		} else if (frame - s.t0 > FRAMES_PER_SEC * (int)BarbSpotEnv("BARB_CONTEST_TIMEOUT", 240.f)) {
+			fail("too slow");
+		}
+	} else if (s.phase == 2) {
+		if (!held(s.spot)) {
+			fail("extractor lost");
+		}
+	} else if (s.phase == 3) {
+		const float k = BarbSpotEnv("BARB_CONTEST_STRONGER", 1.3f);
+		const bool stronger = (inc >= std::max(s.failInc * k, s.failInc + 3.f)) && (army >= std::max(s.failArmy * k, s.failArmy + 500.f));
+		if ((frame - s.t0 >= FRAMES_PER_SEC * (int)BarbSpotEnv("BARB_CONTEST_WAIT", 120.f)) && (stronger || (t2 && !s.failT2))) {
+			s.phase = 0;
+			circuit->LOG("[CONTEST ONE] ai=%d t=%d:%02d ready again: income %.1f (was %.1f) army %.0f (was %.0f) t2=%d",
+					ai, frame / 1800, (frame / 30) % 60, inc, s.failInc, army, s.failArmy, t2);  // test-only - REMOVE BEFORE UPSTREAM
+		}
+	} else if (ownDone && !unit->GetCircuitDef()->IsRoleComm()) {
+		int cpick = -1;
+		CCircuitDef* cDef = nullptr;
+		float cBest = std::numeric_limits<float>::max();
+		for (int i : s.cont) {
+			if (held(i) || !mexSpots[i].isOpen) {
+				continue;
+			}
+			const AIFloat3& p = spots[i].position;
+			CCircuitDef* mDef = buildDef(i);
+			if ((mDef == nullptr) || isEnemyNear(p) || !terrainMgr->CanReachAtSafe(unit, p, bdist)) {
+				continue;
+			}
+			const float score = circuit->GetThreatMap()->GetThreatAt(p) * 10000.f + p.distance2D(start);
+			if (score < cBest) {
+				cBest = score;
+				cpick = i;
+				cDef = mDef;
+			}
+		}
+		if (cpick >= 0) {
+			s.phase = 1;
+			s.spot = cpick;
+			s.t0 = frame;
+			++s.tries;
+			const AIFloat3& p = spots[cpick].position;
+			circuit->LOG("[CONTEST ONE] ai=%d t=%d:%02d TRY spot %d %s at %.0f,%.0f (%.0f from start) threat %.0f by %s, income %.1f army %.0f",
+					ai, frame / 1800, (frame / 30) % 60, cpick, cDef->GetDef()->GetName(), p.x, p.z, p.distance2D(start),
+					circuit->GetThreatMap()->GetThreatAt(p), unit->GetCircuitDef()->GetDef()->GetName(), inc, army);  // test-only - REMOVE BEFORE UPSTREAM
+			return builderMgr->Enqueue(TaskB::Spot(IBuilderTask::BuildType::MEX, IBuilderTask::Priority::HIGH, cDef, p, cpick));
+		}
+	}
+	return nullptr;
+}
+
+IBuilderTask* CEconomyManager::BarbConvEarly(CCircuitUnit* unit)
+  // batch18g4 [CONV EARLY]
+{
+	CBuilderManager* builderMgr = circuit->GetBuilderManager();
+	{  // [CONV EARLY] batch18g: steady energy surplus -> converters early, in small groups at the back of the base
+		const int frame = circuit->GetLastFrame();  // batch18g3: runs before the stalling branch now
+		CTerrainManager* terrainMgr = circuit->GetTerrainManager();
+		static std::map<int, int> barbSurplusSince;
+		static std::map<int, int> barbConvELog;
+		const int barbAi = circuit->GetSkirmishAIId();
+		int& sinceS = barbSurplusSince.emplace(barbAi, -1).first->second;
+		CCircuitDef* convDefE = nullptr;
+		const SConvertExt* cextE = nullptr;
+		if (!BarbOff(circuit, "BARB_NO_CONV_EARLY") && convertDefs.HasAvail()) {
+			const AIFloat3& mb = circuit->GetSetupManager()->GetMetalBase();
+			// batch18g6: steady mode ignores the config's converter lock ("since": 300 on hard), START decides instead
+			const char* barbMv = getenv("BARB_CONV_EARLY_MODE");
+			const bool barbIgnoreSince = !((barbMv != nullptr) && (strcmp(barbMv, "surplus") == 0))
+					&& (getenv("BARB_CONV_EARLY_KEEP_SINCE") == nullptr);
+			convDefE = convertDefs.GetBestDef([frame, terrainMgr, &mb, barbIgnoreSince](CCircuitDef* cdef, const SConvertExt& data) {
+				return !data.isOld && (barbIgnoreSince ? cdef->IsAvailable() : cdef->IsAvailable(frame))
+						&& terrainMgr->CanBeBuiltAt(cdef, mb);
+			});
+
+			cextE = (convDefE != nullptr) ? convertDefs.GetAvailInfo(convDefE) : nullptr;
+		}
+		const float surplusE = GetAvgEnergyIncome() - GetEnergyPull();
+		const char* barbModeV = getenv("BARB_CONV_EARLY_MODE");  // batch18g2: "surplus" = the 18g trigger - test-only
+		const bool barbSurplusMode = (barbModeV != nullptr) && (strcmp(barbModeV, "surplus") == 0);
+		const bool barbShortE = barbSurplusMode ? IsEnergyStalling()  // batch18g3: short = bank < BANK (batch18g4 setting)
+				: (GetEnergyCur() < GetEnergyStore() * BarbEnvF("BARB_CONV_EARLY_BANK", 0.2f));
+
+		if ((cextE == nullptr) || (cextE->energyUse <= 0.f) || barbShortE
+			|| (barbSurplusMode && (surplusE < 0.5f * cextE->energyUse))
+			|| (!barbSurplusMode && (frame < FRAMES_PER_SEC * BarbEnvF("BARB_CONV_EARLY_START", 120.f))))  // batch18g4
+  // batch18g2 "steady": from 2:00, while energy is not short
+		{
+
+			sinceS = -1;
+		} else if (sinceS < 0) {
+			sinceS = frame;
+		}
+		const unsigned int queuedE = builderMgr->GetTasks(IBuilderTask::BuildType::CONVERT).size();
+		static std::map<int, int> barbLastQ;  // batch18g4: pace between new jobs
+		int& lastQ = barbLastQ.emplace(barbAi, -FRAMES_PER_SEC * 600).first->second;
+		const float holdS = barbSurplusMode ? 15.f : BarbEnvF("BARB_CONV_EARLY_HOLD", 10.f);
+		const float paceS = barbSurplusMode ? 5.f : BarbEnvF("BARB_CONV_EARLY_PACE", 20.f);
+		{  // [CONVG] batch18g5 test-only: why the check did (not) queue a job - REMOVE BEFORE UPSTREAM
+			struct SBarbGate { int calls = 0, nodef = 0, shortE = 0, early = 0, hold = 0, pace = 0, mfull = 0, queue = 0, budget = 0, ok = 0, last = 0; };
+			static std::map<int, SBarbGate> barbGate;
+			SBarbGate& bg = barbGate[barbAi];
+			++bg.calls;
+			if (cextE == nullptr) {
+				++bg.nodef;
+			} else if (barbShortE) {
+				++bg.shortE;
+			} else if (!barbSurplusMode && (frame < FRAMES_PER_SEC * BarbEnvF("BARB_CONV_EARLY_START", 120.f))) {
+				++bg.early;
+			} else if ((sinceS < 0) || (frame - sinceS < FRAMES_PER_SEC * holdS)) {
+				++bg.hold;
+			} else if (frame - lastQ < FRAMES_PER_SEC * paceS) {
+				++bg.pace;
+			} else if (IsMetalFull()) {
+				++bg.mfull;
+			} else if (queuedE >= (unsigned)BarbEnvF("BARB_CONV_EARLY_QUEUE", 3.f)) {
+				++bg.queue;
+			} else {
+				int ownedG = 0;
+				for (const auto& kv : circuit->GetTeamUnits()) {
+					if (convertDefs.GetAvailInfo(kv.second->GetCircuitDef()) != nullptr) {
+						++ownedG;
+					}
+				}
+				const int budgetG = std::max(barbSurplusMode ? 0 : (int)BarbEnvF("BARB_CONV_EARLY_MIN", 2.f),
+						(int)(GetAvgEnergyIncome() / (BarbEnvF("BARB_CONV_EARLY_PER", 1.5f) * cextE->energyUse)  /* batch18g6 setting */));
+				if (ownedG + (int)queuedE >= budgetG) {
+					++bg.budget;
+				} else {
+					++bg.ok;
+				}
+			}
+			if (frame - bg.last >= FRAMES_PER_SEC * 30) {
+				const float sto = std::max(1.f, GetEnergyStore());
+				circuit->LOG("[CONVG] ai=%d f=%d calls=%d nodef=%d short=%d early=%d hold=%d pace=%d mfull=%d queue=%d budget=%d ok=%d bank=%.0f inc=%.0f pull=%.0f",
+						barbAi, frame, bg.calls, bg.nodef, bg.shortE, bg.early, bg.hold, bg.pace, bg.mfull, bg.queue, bg.budget, bg.ok,
+						100.f * GetEnergyCur() / sto, GetAvgEnergyIncome(), GetEnergyPull());
+				bg = SBarbGate();
+				bg.last = frame;
+			}
+		}
+		if ((sinceS >= 0) && (frame - sinceS >= FRAMES_PER_SEC * holdS) && (frame - lastQ >= FRAMES_PER_SEC * paceS)
+
+			&& !IsMetalFull() && (queuedE < (unsigned)BarbEnvF("BARB_CONV_EARLY_QUEUE", 3.f)))
+		{
+
+			int owned = 0;
+			for (const auto& kv : circuit->GetTeamUnits()) {
+				if (convertDefs.GetAvailInfo(kv.second->GetCircuitDef()) != nullptr) {
+					++owned;
+				}
+			}
+			const int budget = std::max(barbSurplusMode ? 0 : (int)BarbEnvF("BARB_CONV_EARLY_MIN", 2.f),  // batch18g4 setting
+  // batch18g2: 2 to start with in "steady" mode
+					(int)(GetAvgEnergyIncome() / (BarbEnvF("BARB_CONV_EARLY_PER", 1.5f) * cextE->energyUse)  /* batch18g6 setting */));  // at most ~2/3 of income feeds converters
+
+			const int n = owned + (int)queuedE;
+			if (n < budget) {
+				const int g = n / 4;  // groups of 4, so one blast does not chain through all of them
+				AIFloat3 gpos = circuit->GetSetupManager()->GetMetalBase();
+				if (g > 0) {
+					const float a = 2.4f * g;
+					const float r = 220.f * std::sqrt((float)g);
+					gpos.x += r * std::cos(a);
+					gpos.z += r * std::sin(a);
+					CTerrainManager::CorrectPosition(gpos);
+				}
+				if (!terrainMgr->CanBeBuiltAt(convDefE, gpos)) {
+					gpos = circuit->GetSetupManager()->GetMetalBase();
+				}
+				lastQ = frame;  // batch18g4: the next one after PACE seconds
+
+				if (barbConvELog[barbAi]++ < 40) {  // test-only
+					circuit->LOG("[CONVE] ai=%d f=%d queued %s surplus=%.0f use=%.0f owned=%d queued=%d budget=%d group=%d mode=%s",
+							barbAi, frame, convDefE->GetDef()->GetName(), surplusE, cextE->energyUse, owned, (int)queuedE, budget, g,
+							barbSurplusMode ? "surplus" : "steady");
+
+				}
+				return builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::CONVERT,
+						IBuilderTask::Priority::NORMAL, convDefE, gpos, 0.f, true));
+			}
+		}
+	}
+
+
+	return nullptr;
+}
+
 IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircuitUnit* unit)
 {
 	assert(unit != nullptr);
 	ZoneScoped;
 
 	CBuilderManager* builderMgr = circuit->GetBuilderManager();
+	SBarbBoMex& barbBs = barbBoMex[circuit->GetSkirmishAIId()];  // batch18b
+	++barbBs.calls;
 	if (!builderMgr->CanEnqueueTask(16)) {
+		++barbBs.cantQ;  // batch18b
 		return nullptr;
 	}
 
-	if (IsEnergyStalling()) {
-		return UpdateEnergyTasks(position, unit);
+	{  // [CONV EARLY] batch18g4: now a method
+		IBuilderTask* barbCe = BarbConvEarly(unit);
+		if (barbCe != nullptr) {
+			return barbCe;
+		}
 	}
+
+	if (IsEnergyStalling()) {
+		++barbBs.stallE;  // batch18b
+		BarbESrc(circuit->GetSkirmishAIId(), 1);  // batch18i
+		return UpdateEnergyTasks(position, unit);
+
+	}
+
+
+	// batch18o2: [OWN FIVE] + [CONTEST ONE] moved to CBuilderManager::MakeBuilderTask (the worker that asked takes the job)
 
 	IBuilderTask* task = nullptr;
 	const int frame = circuit->GetLastFrame();
 	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
-
 	if ((builderMgr->GetTasks(IBuilderTask::BuildType::MEXUP).size() < numMexUp) && (GetAvgMetalIncome() > 10.f)) {
+
 		const std::vector<CCircuitDef*>& mexDefOptions = metalDefs.GetBuildDefs(unit->GetCircuitDef());
 		std::vector<std::pair<CCircuitDef*, float>> mexDefs;
 		float maxRange = 0.f;
@@ -1192,7 +1670,40 @@ IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircu
 				const AIFloat3& pos = spots[index].position;
 				task = builderMgr->Enqueue(TaskB::Spot(IBuilderTask::BuildType::MEXUP,
 						IBuilderTask::Priority::HIGH, mexDef, pos, index));
+				++barbBs.up;  // batch18b
 				return task;
+			}
+		}
+	}
+
+	{  // [CONVERT SURPLUS] batch18f: energy thrown away at full storage -> convert it, even while extractor spots are open
+
+		static std::map<int, int> barbFullSince;
+		static std::map<int, int> barbConvLog;
+		int& since = barbFullSince.emplace(circuit->GetSkirmishAIId(), -1).first->second;
+		if (!IsEnergyFull()) {
+			since = -1;
+		} else if (since < 0) {
+			since = frame;
+		}
+		if ((since >= 0) && (frame - since >= FRAMES_PER_SEC * 10) && !BarbOff(circuit, "BARB_NO_CONVERT_SURPLUS")
+			&& convertDefs.HasAvail() && !IsMetalFull()
+			&& (builderMgr->GetTasks(IBuilderTask::BuildType::CONVERT).size() < 2))
+		{
+			const AIFloat3& cpos = circuit->GetSetupManager()->GetMetalBase();
+			CCircuitDef* convertDef = convertDefs.GetBestDef([frame, terrainMgr, &cpos](CCircuitDef* cdef, const SConvertExt& data) {
+				return !data.isOld && cdef->IsAvailable(frame) && terrainMgr->CanBeBuiltAt(cdef, cpos);
+			});
+			const SConvertExt* cext = (convertDef != nullptr) ? convertDefs.GetAvailInfo(convertDef) : nullptr;
+			const float surplus = GetAvgEnergyIncome() - GetEnergyPull();
+			if ((cext != nullptr) && (surplus > 0.5f * cext->energyUse)) {
+				since = frame;  // the next one only after another 10 s of full storage
+				if (barbConvLog[circuit->GetSkirmishAIId()]++ < 30) {  // test-only
+					circuit->LOG("[CONV] ai=%d f=%d queued %s surplus=%.0f use=%.0f make=%.2f", circuit->GetSkirmishAIId(), frame,
+							convertDef->GetDef()->GetName(), surplus, cext->energyUse, cext->make);
+				}
+				return builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::CONVERT,
+						IBuilderTask::Priority::NORMAL, convertDef, cpos, 0.f, true));
 			}
 		}
 	}
@@ -1200,6 +1711,12 @@ IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircu
 	CMetalManager* metalMgr = circuit->GetMetalManager();
 	CCircuitDef* mexDef = nullptr;
 	const unsigned int mexTaskSize = builderMgr->GetTasks(IBuilderTask::BuildType::MEX).size();
+
+	if (mexTaskSize >= (unsigned)mexMax) {  // batch18b
+		++barbBs.maxHit;
+	} else if (builderMgr->CanUpMex(unit->GetCircuitDef())) {
+		++barbBs.canUp;
+	}
 	if (mexTaskSize < (unsigned)mexMax/*builderMgr->GetWorkerCount() * 2 + 1*/
 		&& ((GetAvgMetalIncome() < 100.f) || !IsMetalFull())
 		&& !builderMgr->CanUpMex(unit->GetCircuitDef()))
@@ -1234,12 +1751,23 @@ IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircu
 				}
 				return false;
 			};
+			const char* barbBoMexRv = getenv("BARB_BO_MEX_R");  // batch18f test-only "boxed in" drill - REMOVE BEFORE UPSTREAM
+			const float barbBoMexR = (barbBoMexRv != nullptr) ? (float)atof(barbBoMexRv) : 0.f;
 			// NOTE: threatmap type is set outside
 			CMetalData::PointPredicate predicate = [this, &spots, map, &mexDefs, terrainMgr, unit, &mexDef,
-					recovering, recoverRadius, &homePos, &isEnemyNear](int index) {
+					recovering, recoverRadius, &homePos, &isEnemyNear, barbBoMexR](int index) {
+
 				const AIFloat3& pos = spots[index].position;
+				SBarbBoMex& bsp = barbBoMex[circuit->GetSkirmishAIId()];  // batch18b
+				if (!IsAllyOpenMexSpot(index)) {
+					++bsp.pOpen;
+				} else if (terrainMgr->IsZoneAlly(pos)) {
+					++bsp.pZone;
+				}
 				if (IsAllyOpenMexSpot(index) && !terrainMgr->IsZoneAlly(pos)
-					&& (recovering  // [ECO RECOVER] near base and clear of armed enemies, nearest to base first
+					&& ((barbBoMexR <= 0.f) || (pos.SqDistance2D(homePos) < SQUARE(barbBoMexR)))  // batch18f test-only
+					&& (recovering
+  // [ECO RECOVER] near base and clear of armed enemies, nearest to base first
 						? ((pos.SqDistance2D(homePos) < SQUARE(recoverRadius)) && !isEnemyNear(pos)
 							&& terrainMgr->CanReachAt(unit, pos, unit->GetCircuitDef()->GetBuildDistance()))
 						: terrainMgr->CanReachAtSafe(unit, pos, unit->GetCircuitDef()->GetBuildDistance())))  // hostile environment
@@ -1249,13 +1777,35 @@ IBuilderTask* CEconomyManager::UpdateMetalTasks(const AIFloat3& position, CCircu
 							&& map->IsPossibleToBuildAt(mDef->GetDef(), pos, UNIT_NO_FACING))
 						{
 							mexDef = mDef;
+							++bsp.pOk;  // batch18b
 							return true;
 						}
 					}
 				}
+				if (IsAllyOpenMexSpot(index) && !terrainMgr->IsZoneAlly(pos)) {
+					++bsp.pRB;  // batch18b: open, not an ally zone, but unreachable/unsafe or unbuildable
+					const float bd = unit->GetCircuitDef()->GetBuildDistance();  // batch18q which one
+					const bool home = pos.SqDistance2D(homePos) < SQUARE(1500.f);
+					if (!terrainMgr->CanReachAt(unit, pos, bd)) {
+						++bsp.pUnreach;
+						bsp.hUnreach += home ? 1 : 0;
+					} else if (!terrainMgr->CanReachAtSafe(unit, pos, bd)) {
+						++bsp.pUnsafe;
+						bsp.hUnsafe += home ? 1 : 0;
+					} else {
+						++bsp.pBlocked;
+						bsp.hBlocked += home ? 1 : 0;
+					}
+				}
+
 				return false;
 			};
 			int index = metalMgr->GetSpotToBuild(recovering ? homePos : position, predicate);  // [ECO RECOVER]
+			if (index != -1) {  // batch18b
+				++barbBs.made;
+			} else {
+				++barbBs.none;
+			}
 			if (index != -1) {
 				const AIFloat3& pos = spots[index].position;
 				task = builderMgr->Enqueue(TaskB::Spot(IBuilderTask::BuildType::MEX,
@@ -1379,14 +1929,56 @@ IBuilderTask* CEconomyManager::UpdateReclaimTasks(const AIFloat3& position, CCir
 	return task;
 }
 
+// [EGATE] batch18i test-only: why energy jobs are queued - REMOVE BEFORE UPSTREAM
+namespace {
+struct SBarbEGate {
+	int last = 0, cantQ = 0, req = 0, made = 0, geo = 0, noPos = 0;
+	int src[7] = {0, 0, 0, 0, 0, 0, 0};
+	std::map<std::string, int> defs;
+};
+std::map<int, SBarbEGate> barbEGate;
+std::map<int, int> barbESrcNext;
+}  // namespace
+
+void CEconomyManager::BarbESrc(int ai, int src)  // batch18i
+{
+	barbESrcNext[ai] = src;
+}
+
 IBuilderTask* CEconomyManager::UpdateEnergyTasks(const AIFloat3& position, CCircuitUnit* unit)
 {
 	ZoneScoped;
 
+	const int barbEAi = circuit->GetSkirmishAIId();  // [EGATE] batch18i
+	SBarbEGate& eg = barbEGate[barbEAi];
+	{
+		int barbSrc = barbESrcNext[barbEAi];
+		barbESrcNext[barbEAi] = 0;
+		++eg.src[(barbSrc >= 0 && barbSrc < 7) ? barbSrc : 0];
+		const int f = circuit->GetLastFrame();
+		if (f - eg.last >= FRAMES_PER_SEC * 30) {
+			std::string d;
+			for (const auto& kv : eg.defs) {
+				d += kv.first + ":" + std::to_string(kv.second) + " ";
+			}
+			circuit->LOG("[EGATE] ai=%d t=%d:%02d calls stall=%d fac=%d nano=%d idle=%d efin=%d ereev=%d other=%d | cantQ=%d req=%d made=%d geo=%d noPos=%d | eInc=%.0f ePull=%.0f eCur=%.0f eSto=%.0f stallE=%d mInc=%.1f mPull=%.1f mCur=%.0f | made: %s",
+					barbEAi, f / (FRAMES_PER_SEC * 60), (f / FRAMES_PER_SEC) % 60,
+					eg.src[1], eg.src[2], eg.src[3], eg.src[4], eg.src[5], eg.src[6], eg.src[0],
+					eg.cantQ, eg.req, eg.made, eg.geo, eg.noPos,
+					GetAvgEnergyIncome(), GetEnergyPull(), GetEnergyCur(), GetEnergyStore(), IsEnergyStalling() ? 1 : 0,
+					GetAvgMetalIncome(), GetMetalPull(), GetMetalCur(), d.empty() ? "-" : d.c_str());
+			eg = SBarbEGate();
+			eg.last = f;
+		}
+	}
+	bool barbEMade = false;
+
 	CBuilderManager* builderMgr = circuit->GetBuilderManager();
 	if (!builderMgr->CanEnqueueTask(32)) {
+		++eg.cantQ;  // batch18i
 		return nullptr;
 	}
+
 
 	// check energy / metal ratio
 	float metalIncome = GetAvgMetalIncome();
@@ -1401,7 +1993,11 @@ IBuilderTask* CEconomyManager::UpdateEnergyTasks(const AIFloat3& position, CCirc
 	metalIncome = std::min(metalIncome, energyIncome) * energyFactor;
 	const float buildPower = std::min(builderMgr->GetBuildPower(), metalIncome);
 	energyIncome *= isEnergyStalling ? 0.5f : 1.f;
+	if (isEnergyRequired) {
+		++eg.req;  // batch18i
+	}
 	isEnergyStalling |= isEnergyRequired;
+
 	bool isLastHope = isEnergyStalling;
 	const int frame = circuit->GetLastFrame();
 	float bestResDist = std::numeric_limits<float>::max();
@@ -1471,8 +2067,10 @@ IBuilderTask* CEconomyManager::UpdateEnergyTasks(const AIFloat3& position, CCirc
 		bestDef = hopeDef;
 	}
 	if (bestDef == nullptr) {
+		++eg.geo;  // batch18i
 		return UpdateGeoTasks(position, unit);
 	}
+
 
 	// Find place to build
 	// TODO: Add place finder
@@ -1506,15 +2104,23 @@ IBuilderTask* CEconomyManager::UpdateEnergyTasks(const AIFloat3& position, CCirc
 				: IBuilderTask::Priority::NORMAL;
 		IBuilderTask* task = builderMgr->Enqueue(TaskB::Common(IBuilderTask::BuildType::ENERGY,
 												 priority, bestDef, buildPos, 0.f, true));
+		++eg.made;  // batch18i
+		++eg.defs[bestDef->GetDef()->GetName()];
+		barbEMade = true;
+
 		if ((unit == nullptr) || unit->GetCircuitDef()->CanBuild(bestDef)) {
 			return task;
 		}
 	}
 
+	if (!barbEMade) {
+		++eg.noPos;  // batch18i
+	}
 	return nullptr;
 }
 
-IBuilderTask* CEconomyManager::UpdateGeoTasks(const AIFloat3& position, CCircuitUnit* unit)
+IBuilderTask* CEconomyManager::UpdateGeoTasks(
+const AIFloat3& position, CCircuitUnit* unit)
 {
 	ZoneScoped;
 
@@ -1580,6 +2186,21 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 					circuit->GetLastFrame() / (FRAMES_PER_SEC * 60), n, circuit->GetFactoryManager()->GetFactoryCount());
 		}
 	}
+	if (isEnergyRequired && (circuit->GetFactoryManager()->GetFactoryCount() == 0)  // [START FAC] batch18l
+		&& (circuit->GetLastFrame() > FRAMES_PER_SEC * BarbEnvF("BARB_START_FAC_SEC", 75.f)) && !BarbOff(circuit, "BARB_NO_START_FAC")
+		&& (GetEnergyCur() >= 0.8f * GetEnergyStore()) && (GetMetalCur() >= 0.5f * GetMetalStore()))  // the bank is there
+	{
+		isEnergyRequired = false;  // the energy request must not block the first factory (stored resources pay for it)
+		static std::map<int, int> startFacLog;  // test-only - REMOVE BEFORE UPSTREAM
+		const int f = circuit->GetLastFrame();
+		int& lf = startFacLog[circuit->GetSkirmishAIId()];
+		if (f - lf >= FRAMES_PER_SEC * 30) {
+			lf = f;
+			circuit->LOG("[START FAC] ai=%d t=%d:%02d no factory yet: energy request cleared (mCur=%.0f eCur=%.0f energyJobs=%d)",
+					circuit->GetSkirmishAIId(), f / 1800, (f / 30) % 60, GetMetalCur(), GetEnergyCur(),
+					(int)builderMgr->GetTasks(IBuilderTask::BuildType::ENERGY).size());
+		}
+	}
 	if (!builderMgr->CanEnqueueTask(64) || isEnergyRequired) {
 		return nullptr;
 	}
@@ -1587,6 +2208,7 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 	/*
 	 * check air pads
 	 */
+
 	{
 		IBuilderTask* task = nullptr;
 		if (CheckAirpadRequired(position, unit, task)) {
@@ -1660,7 +2282,9 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 	}
 	if (!isRebuild && ((engyFactor < energyPower) || IsEnergyStalling())) {
 		isEnergyRequired = true;  // enough metal, request energy
+		BarbESrc(circuit->GetSkirmishAIId(), 2);  // batch18i
 		UpdateEnergyTasks(geom::is_valid(position) ? position : circuit->GetSetupManager()->GetBasePos(), unit);
+
 		return nullptr;
 	}
 	if (!isStart && !circuit->IsSlave() && !factoryMgr->IsSwitchAllowed(facDef)) {
@@ -1731,9 +2355,20 @@ IBuilderTask* CEconomyManager::UpdateFactoryTasks(const AIFloat3& position, CCir
 		}
 	}
 
+	{  // batch18o3 [SAFE LAB] also the first factory (its order has no position yet) and the T2 labs placed here
+		extern AIFloat3 BarbSafeLabPos(CCircuitAI* circuit, CCircuitDef* facDef, CCircuitDef* reprDef, const AIFloat3& pos);
+		const AIFloat3 barbFrom = geom::is_valid(buildPos) ? buildPos : circuit->GetSetupManager()->GetStartPos();
+		const AIFloat3 barbTo = BarbSafeLabPos(circuit, facDef, reprDef, barbFrom);
+		if (barbTo != barbFrom) {
+			buildPos = barbTo;
+			if (factoryTask->GetFacing() != UNIT_NO_FACING) {
+				factoryTask->SetBuildPos(buildPos);
+			}
+		}
+	}
 	factoryTask->SetPosition(buildPos);
-
 	if (factoryTask->IsPlop()
+
 		|| (terrainMgr->CanBeBuiltAtSafe(facDef, buildPos)
 			&& ((unit == nullptr) || terrainMgr->CanReachAtSafe(unit, buildPos, unit->GetCircuitDef()->GetBuildDistance()))))
 	{
@@ -2125,8 +2760,10 @@ bool CEconomyManager::CheckAssistRequired(const AIFloat3& position, CCircuitUnit
 		|| IsEnergyStalling())
 	{
 		isEnergyRequired = true;  // enough metal, request energy
+		BarbESrc(circuit->GetSkirmishAIId(), 3);  // batch18i
 		UpdateEnergyTasks(position, unit);
 		return true;
+
 	}
 
 	// [BP WAVE] metal banked and well short of the nano target: order a whole nano farm at once (human-style).

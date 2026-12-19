@@ -61,6 +61,116 @@
 
 namespace circuit {
 
+// batch18c [BOP] build-order drill: why extractor jobs are not picked - REMOVE BEFORE UPSTREAM
+enum BarbPickR { BPR_ASSIGN, BPR_NOSPARE, BPR_RADIUS, BPR_RANGE, BPR_UNREACH, BPR_UNSAFE, BPR_PATH, BPR_TRAVEL, BPR_OK, BPR_N };
+static const char* barbPickRName[BPR_N] = {"assign", "noSpare", "radius", "range2000", "unreach", "unsafe", "path", "travel", "eligible"};
+struct SBarbPick {
+	long r[BPR_N] = {};
+	std::map<std::string, int> picks;
+	int calls = 0;
+};
+static std::map<int, SBarbPick> barbPick[3];  // 0 comm, 1 energizer, 2 general builder
+static const char* BarbPickTypeName(const IBuilderTask* t)
+{
+	if (t == nullptr) {
+		return "none";
+	}
+	switch (t->GetBuildType()) {
+		case IBuilderTask::BuildType::FACTORY:   return "FACTORY";
+		case IBuilderTask::BuildType::NANO:      return "NANO";
+		case IBuilderTask::BuildType::STORE:     return "STORE";
+		case IBuilderTask::BuildType::ENERGY:    return "ENERGY";
+		case IBuilderTask::BuildType::GEO:       return "GEO";
+		case IBuilderTask::BuildType::DEFENCE:   return "DEFENCE";
+		case IBuilderTask::BuildType::RADAR:     return "RADAR";
+		case IBuilderTask::BuildType::CONVERT:   return "CONVERT";
+		case IBuilderTask::BuildType::MEX:       return "MEX";
+		case IBuilderTask::BuildType::MEXUP:     return "MEXUP";
+		case IBuilderTask::BuildType::REPAIR:    return "REPAIR";
+		case IBuilderTask::BuildType::RECLAIM:   return "RECLAIM";
+		case IBuilderTask::BuildType::RESURRECT: return "RESURRECT";
+		case IBuilderTask::BuildType::PATROL:    return "PATROL";
+		case IBuilderTask::BuildType::GUARD:     return "GUARD";
+		case IBuilderTask::BuildType::COMBAT:    return "COMBAT";
+		case IBuilderTask::BuildType::WAIT:      return "WAIT";
+		default: return "OTHER";
+	}
+}
+static void BarbPickProbe(CCircuitAI* circuit, CBuilderManager* mgr, CCircuitUnit* unit, const IBuilderTask* picked,
+		int picker, const CQueryCostMap* query, float sqMaxBaseRange)
+{
+	SBarbPick& st = barbPick[picker][circuit->GetSkirmishAIId()];
+	++st.calls;
+	++st.picks[BarbPickTypeName(picked)];
+	if ((picked != nullptr) && (picked->GetBuildType() == IBuilderTask::BuildType::MEX)) {
+		return;
+	}
+	const int frame = circuit->GetLastFrame();
+	const AIFloat3& pos = unit->GetPos(frame);
+	const AIFloat3& basePos = circuit->GetSetupManager()->GetBasePos();
+	CCircuitDef* cdef = unit->GetCircuitDef();
+	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
+	CMetalManager* metalMgr = circuit->GetMetalManager();
+	CPathFinder* pathfinder = circuit->GetPathfinder();
+	const CMetalData::Clusters& clusters = metalMgr->GetClusters();
+	const float maxSpeed = cdef->GetSpeed() / pathfinder->GetSquareSize() * COST_BASE;
+	const int buildDistance = std::max<int>(cdef->GetBuildDistance(), pathfinder->GetSquareSize());
+	const bool commNotReady = !circuit->GetEconomyManager()->IsExcessed();
+	for (const IBuilderTask* t : mgr->GetTasks(IBuilderTask::BuildType::MEX)) {
+		const AIFloat3& bp = t->GetPosition();
+		const AIFloat3 buildPos = geom::is_valid(bp) ? bp : pos;
+		const int ci = metalMgr->FindNearestCluster(buildPos);
+		const AIFloat3& testPos = (ci < 0) ? buildPos : clusters[ci].position;
+		BarbPickR r = BPR_OK;
+		const bool isClose = pos.SqDistance2D(buildPos) < SQUARE(buildDistance);
+		if (!t->CanAssignTo(unit)) {
+			r = BPR_ASSIGN;
+		} else if ((picker == 0) && commNotReady && (t->GetBuildDef() != nullptr) && (t->GetPriority() != IBuilderTask::Priority::NOW)) {
+			r = BPR_NOSPARE;
+		} else if ((picker == 0) && ((basePos.SqDistance2D(testPos) > sqMaxBaseRange) || (basePos.SqDistance2D(buildPos) > sqMaxBaseRange))) {
+			r = BPR_RADIUS;
+		} else if ((picker == 1) && ((pos.SqDistance2D(testPos) > SQUARE(2000.f))
+				|| (basePos.SqDistance2D(testPos) > std::max(pos.SqDistance2D(basePos), SQUARE(2000.f)))))
+		{
+			r = BPR_RANGE;
+		} else if (!terrainMgr->CanReachAt(unit, buildPos, cdef->GetBuildDistance())) {
+			r = BPR_UNREACH;
+		} else if (circuit->GetInflMap()->GetInfluenceAt((picker == 2) ? buildPos : testPos) < -INFL_EPS) {
+			r = BPR_UNSAFE;
+		} else if (!isClose && (query != nullptr) && (query->GetCostAt(buildPos, buildDistance) < 0.f)) {
+			r = BPR_PATH;
+		} else if ((picker != 2) && !isClose && (query != nullptr)
+				&& (std::max(query->GetCostAt(buildPos, buildDistance), COST_BASE) >= MAX_TRAVEL_SEC * maxSpeed))
+		{
+			r = BPR_TRAVEL;
+		}
+		++st.r[r];
+	}
+}
+std::string BarbBoPickStats(int ai)  // batch18c: called by CircuitAI every 30 s
+{
+	static const char* pn[3] = {"comm", "ener", "bld"};
+	std::string out;
+	for (int p = 0; p < 3; ++p) {
+		SBarbPick& st = barbPick[p][ai];
+		if (st.calls == 0) {
+			continue;
+		}
+		out += std::string(" | ") + pn[p] + " calls=" + std::to_string(st.calls) + " picks:";
+		for (auto& kv : st.picks) {
+			out += " " + kv.first + "=" + std::to_string(kv.second);
+		}
+		out += " mexJobs:";
+		for (int i = 0; i < BPR_N; ++i) {
+			if (st.r[i] > 0) {
+				out += std::string(" ") + barbPickRName[i] + "=" + std::to_string(st.r[i]);
+			}
+		}
+		st = SBarbPick();
+	}
+	return out;
+}
+
 // [PER-AI SWITCH] test-only: BARB_NO_X=1 -> off for all AIs; BARB_NO_X=ai1 or ai0,ai2 -> off for those AIs - REMOVE BEFORE UPSTREAM
 static bool BarbOff(const CCircuitAI* c, const char* name)
 {
@@ -652,6 +762,81 @@ void CBuilderManager::ActivateTask(IBuilderTask* task)
 	task->Activate();
 }
 
+// batch18o3 [SAFE LAB] a factory goes into the safe zone behind the start (away from the map centre)
+// batch18q [MEX FLOW] extractor jobs made / finished / dropped and why - test-only - REMOVE BEFORE UPSTREAM
+struct SBarbMexFlow {
+	int made = 0, done = 0, dropped = 0, droppedStarted = 0;
+	std::map<std::string, int> why;
+	int nextLog = 0;
+};
+static std::map<int, SBarbMexFlow> barbMexFlow;
+static void BarbMexFlowLog(CCircuitAI* c)
+{
+	SBarbMexFlow& m = barbMexFlow[c->GetSkirmishAIId()];
+	const int f = c->GetLastFrame();
+	if (f < m.nextLog) {
+		return;
+	}
+	m.nextLog = (f / (FRAMES_PER_SEC * 60) + 1) * FRAMES_PER_SEC * 60;
+	std::string w;
+	for (const auto& kv : m.why) {
+		w += " " + kv.first + "=" + std::to_string(kv.second);
+	}
+	c->LOG("[MEX FLOW] ai=%d t=%d:%02d made=%d done=%d dropped=%d (started %d)%s",
+			c->GetSkirmishAIId(), f / 1800, (f / 30) % 60, m.made, m.done, m.dropped, m.droppedStarted, w.c_str());
+	const int next = m.nextLog;
+	m = SBarbMexFlow();
+	m.nextLog = next;
+}
+
+static size_t GetTasksBarb(CCircuitAI* circuit)
+
+{
+	return circuit->GetBuilderManager()->GetTasks(IBuilderTask::BuildType::FACTORY).size();
+}
+
+AIFloat3 BarbSafeLabPos(CCircuitAI* circuit, CCircuitDef* facDef, CCircuitDef* reprDef, const AIFloat3& pos)
+{
+	if ((facDef == nullptr) || !geom::is_valid(pos) || BarbOff(circuit, "BARB_NO_SAFE_LAB")) {
+		return pos;
+	}
+	auto envF = [](const char* k, float d) { const char* v = getenv(k); return ((v != nullptr) && (*v != 0)) ? (float)atof(v) : d; };
+	const AIFloat3 start = circuit->GetSetupManager()->GetStartPos();
+	if (pos.distance2D(start) > envF("BARB_SAFE_LAB_MAXR", 1500.f)) {
+		return pos;  // a far plant (sea plant, forward base): leave it
+	}
+	const AIFloat3 centre = CTerrainManager::GetTerrainCenter();
+	float bx = start.x - centre.x;
+	float bz = start.z - centre.z;
+	const float bl = sqrtf(bx * bx + bz * bz);
+	if (bl < 500.f) {
+		return pos;  // start at the centre: no "behind"
+	}
+	bx /= bl;
+	bz /= bl;
+	const int k = circuit->GetFactoryManager()->GetFactoryCount() + (int)GetTasksBarb(circuit);
+	static const float ang[] = {0.f, 45.f, -45.f, 90.f, -90.f, 22.f, -22.f, 67.f, -67.f};
+	const float dist = envF("BARB_SAFE_LAB_D", 420.f);
+	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
+	CCircuitDef* moveDef = ((reprDef != nullptr) && (reprDef->GetMobileId() >= 0)) ? reprDef : facDef;
+	for (int t = 0; t < 9; ++t) {
+		const float a = ang[(k + t) % 9] * 3.14159265f / 180.f;
+		const float dx = bx * cosf(a) - bz * sinf(a);
+		const float dz = bx * sinf(a) + bz * cosf(a);
+		AIFloat3 p(start.x + dx * dist, start.y, start.z + dz * dist);
+		CTerrainManager::CorrectPosition(p);
+		const AIFloat3 bp = terrainMgr->GetBuildPosition(moveDef, p);
+		if (geom::is_valid(bp) && (bp.distance2D(start) < dist + 350.f) && terrainMgr->CanBeBuiltAtSafe(facDef, bp)) {
+			const int f = circuit->GetLastFrame();
+			circuit->LOG("[SAFE LAB] ai=%d t=%d:%02d %s moved from %.0f,%.0f (%.0f from start) to %.0f,%.0f (%.0f from start, slot %d)",
+					circuit->GetSkirmishAIId(), f / 1800, (f / 30) % 60, facDef->GetDef()->GetName(), pos.x, pos.z, pos.distance2D(start),
+					bp.x, bp.z, bp.distance2D(start), (k + t) % 9);  // test-only - REMOVE BEFORE UPSTREAM
+			return bp;
+		}
+	}
+	return pos;
+}
+
 IBuilderTask* CBuilderManager::Enqueue(const TaskB::SBuildTask& ti)
 {
 	IBuilderTask* task;
@@ -659,7 +844,9 @@ IBuilderTask* CBuilderManager::Enqueue(const TaskB::SBuildTask& ti)
 	switch (ti.type) {
 		case IBuilderTask::BuildType::FACTORY: {
 			const SResource cost = ti.b.isPlop ? SResource{1.f, 0.f} : SResource{ti.buildDef->GetCostM(), ti.buildDef->GetCostE()};
-			task = new CBFactoryTask(this, ti.priority, ti.buildDef, ti.ref.reprDef, ti.position, cost, ti.f.shake, ti.b.isPlop, ti.timeout);
+			const AIFloat3 barbPos = ti.b.isPlop ? ti.position : BarbSafeLabPos(circuit, ti.buildDef, ti.ref.reprDef, ti.position);  // batch18o3
+			task = new CBFactoryTask(this, ti.priority, ti.buildDef, ti.ref.reprDef, barbPos, cost, ti.f.shake, ti.b.isPlop, ti.timeout);
+
 			if (ti.isActive) {
 				task->Activate();  // circuit->GetFactoryManager()->ApplySwitchFrame();
 			}
@@ -712,7 +899,10 @@ IBuilderTask* CBuilderManager::Enqueue(const TaskB::SBuildTask& ti)
 		case IBuilderTask::BuildType::MEX: {
 			const SResource cost = {ti.buildDef->GetCostM(), ti.buildDef->GetCostE()};
 			task = new CBMexTask(this, ti.priority, ti.buildDef, ti.i.spotId, ti.position, cost, ti.timeout);
+			++barbMexFlow[circuit->GetSkirmishAIId()].made;  // batch18q
+			BarbMexFlowLog(circuit);
 		} break;
+
 		case IBuilderTask::BuildType::MEXUP: {
 			const SResource cost = {ti.buildDef->GetCostM(), ti.buildDef->GetCostE()};
 			task = new CBMexUpTask(this, ti.priority, ti.buildDef, ti.i.spotId, ti.position, cost, ti.timeout);
@@ -811,8 +1001,11 @@ void CBuilderManager::AssignTask(CCircuitUnit* unit)
 	static_cast<CBuilderScript*>(script)->TaskAssigned(unit);
 }
 
+const char* barbAbortWhy = nullptr;  // batch18o [FAC ABORT] reason of the next AbortTask - test-only - REMOVE BEFORE UPSTREAM
+
 void CBuilderManager::DequeueTask(IUnitTask* task, bool done)
 {
+
 	switch (task->GetType()) {
 		case IUnitTask::Type::BUILDER: {
 			IBuilderTask* taskB = static_cast<IBuilderTask*>(task);
@@ -824,8 +1017,30 @@ void CBuilderManager::DequeueTask(IUnitTask* task, bool done)
 			if (it == tasks.end()) {
 				break;
 			}
+			if (taskB->GetBuildType() == IBuilderTask::BuildType::MEX) {  // batch18q [MEX FLOW]
+				SBarbMexFlow& mf = barbMexFlow[circuit->GetSkirmishAIId()];
+				if (done) {
+					++mf.done;
+				} else {
+					++mf.dropped;
+					mf.droppedStarted += (taskB->GetTarget() != nullptr) ? 1 : 0;
+					++mf.why[(barbAbortWhy != nullptr) ? barbAbortWhy : "other"];
+				}
+				BarbMexFlowLog(circuit);
+			}
+			if (!done && (taskB->GetBuildType() == IBuilderTask::BuildType::FACTORY)) {
+  // batch18o [FAC ABORT] test-only - REMOVE BEFORE UPSTREAM
+				const int fr = circuit->GetLastFrame();
+				CCircuitDef* fd = taskB->GetBuildDef();
+				const AIFloat3& fp = taskB->GetPosition();
+				circuit->LOG("[FAC ABORT] ai=%d t=%d:%02d %s cost=%.0f started=%d builders=%d at %.0f,%.0f why=%s",
+						circuit->GetSkirmishAIId(), fr / 1800, (fr / 30) % 60, (fd != nullptr) ? fd->GetDef()->GetName() : "?",
+						(fd != nullptr) ? fd->GetCostM() : 0.f, (taskB->GetTarget() != nullptr) ? 1 : 0, (int)taskB->GetAssignees().size(),
+						fp.x, fp.z, (barbAbortWhy != nullptr) ? barbAbortWhy : "other");
+			}
 			switch (taskB->GetBuildType()) {
 				case IBuilderTask::BuildType::REPAIR: {
+
 					repairUnits.erase(static_cast<CBRepairTask*>(taskB)->GetTargetId());
 				} break;
 				case IBuilderTask::BuildType::RECLAIM: {
@@ -842,8 +1057,10 @@ void CBuilderManager::DequeueTask(IUnitTask* task, bool done)
 		} break;
 		default: break;
 	}
+	barbAbortWhy = nullptr;  // batch18o
 	ITaskModule::DequeueTask(task, done);
 }
+
 
 void CBuilderManager::FallbackTask(CCircuitUnit* unit)
 {
@@ -1068,8 +1285,50 @@ IBuilderTask* CBuilderManager::MakeEnergizerTask(CCircuitUnit* unit, const CQuer
 		std::make_pair(IBuilderTask::BuildType::TERRAFORM, SQUARE(2000.f)),
 	};
 
+	// [CONV EARLY] batch18g: a base builder takes converter jobs first while energy is not short - one builder at a time
+	const char* barbCv = getenv("BARB_CONV_EARLY_CANCEL");  // batch18g4 setting
+	const float barbCancel = (barbCv != nullptr) ? (float)atof(barbCv) : 0.05f;
+	if (!BarbOff(circuit, "BARB_NO_CONV_EARLY")
+		&& (economyMgr->GetEnergyCur() >= economyMgr->GetEnergyStore() * barbCancel))
+	{
+		economyMgr->BarbConvEarly(unit);  // batch18g4: the base builder makes the job itself, the shared queue may be full
+
+
+		bool otherOnIt = false;
+		for (const IBuilderTask* c : GetTasks(IBuilderTask::BuildType::CONVERT)) {
+			for (CCircuitUnit* a : c->GetAssignees()) {
+				if (a != unit) {
+					otherOnIt = true;
+				}
+			}
+		}
+		float bestSq = std::numeric_limits<float>::max();
+		for (const IBuilderTask* c : GetTasks(IBuilderTask::BuildType::CONVERT)) {
+			if (otherOnIt || !c->CanAssignTo(unit)) {
+				continue;
+			}
+			const AIFloat3& cbp = c->GetPosition();
+			const AIFloat3 cPos = geom::is_valid(cbp) ? cbp : pos;
+			if ((basePos.SqDistance2D(cPos) > SQUARE(2000.f))
+				|| !terrainMgr->CanReachAt(unit, cPos, cdef->GetBuildDistance())
+				|| (inflMap->GetInfluenceAt(cPos) < -INFL_EPS))
+			{
+				continue;
+			}
+			const float dSq = pos.SqDistance2D(cPos);
+			if (dSq < bestSq) {
+				bestSq = dSq;
+				task = c;
+			}
+		}
+	}
+
 	for (const std::pair<IBuilderTask::BuildType, float>& pair : prioTasks) {
+		if (task != nullptr) {  // batch18g: converter job already chosen
+			break;
+		}
 		const float maxSqTaskDist = std::max(maxSqBaseDist, pair.second);
+
 		for (const IBuilderTask* candidate : GetTasks(pair.first)) {
 			if (!candidate->CanAssignTo(unit)) {
 				continue;
@@ -1151,6 +1410,7 @@ IBuilderTask* CBuilderManager::MakeEnergizerTask(CCircuitUnit* unit, const CQuer
 		}
 	}
 
+	BarbPickProbe(circuit, this, unit, task, 1, query, 0.f);  // batch18c [BOP]
 	return const_cast<IBuilderTask*>(task);
 }
 
@@ -1171,8 +1431,15 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 		return const_cast<IBuilderTask*>(task);
 	}
 
+	{  // batch18o3 [OWN FIVE] commander fallback: a safe spot the workers could not build
+		IBuilderTask* barbSpot = economyMgr->BarbHomeSpots(unit);
+		if ((barbSpot != nullptr) && barbSpot->CanAssignTo(unit)) {
+			return barbSpot;
+		}
+	}
 	economyMgr->MakeEconomyTasks(pos, unit);
 	const bool isNotReady = !economyMgr->IsExcessed();
+
 
 	CMetalManager* metalMgr = circuit->GetMetalManager();
 	const CMetalData::Clusters& clusters = metalMgr->GetClusters();
@@ -1203,12 +1470,15 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 	taskWeights[(int)IBuilderTask::BuildType::SONAR]   = enemyDivBase;
 	taskWeights[(int)IBuilderTask::BuildType::MEX]     = baseDivEnemy * metalDivEnergy;
 
+	const float barbCommMexR = CCombatTask::GetCommMexRadius(circuit);  // batch18d [COMM MEX]
+	const bool barbCommQuiet = CCombatTask::IsCommQuiet(circuit);
 	for (const std::set<IBuilderTask*>& tasks : buildTasks) {
 		for (const IBuilderTask* candidate : tasks) {
 			if (!candidate->CanAssignTo(unit)
 				|| (isNotReady
 					&& (candidate->GetBuildDef() != nullptr)
-					&& (candidate->GetPriority() != IBuilderTask::Priority::NOW)))
+					&& (candidate->GetPriority() != IBuilderTask::Priority::NOW)
+					&& !((barbCommMexR > 0.f) && (candidate->GetBuildType() == IBuilderTask::BuildType::MEX))))  // batch18d
 			{
 				continue;
 			}
@@ -1244,8 +1514,18 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 						&& (circuit->GetFactoryManager()->GetFactoryCount() == 0)
 						&& (!BarbOff(circuit, "BARB_NO_FACTORY_EXEMPT")))  // [FIRST FACTORY TEST] A/B switch - REMOVE BEFORE UPSTREAM
 						? sqFactoryRange : sqMaxBaseRange;
-				if ((basePos.SqDistance2D(testPos) > sqRange)
-					|| (basePos.SqDistance2D(buildPos) > sqRange)  // [COMM WATCH2] the job itself must be inside too
+				float sqRangeB = ((barbCommMexR > 0.f) && barbCommQuiet  // batch18d [COMM MEX] home-ring extractors
+						&& (candidate->GetBuildType() == IBuilderTask::BuildType::MEX)
+						&& (inflMap->GetEnemyInflAt(buildPos) < INFL_EPS))
+						? std::max(sqRange, SQUARE(barbCommMexR)) : sqRange;
+				if ((candidate->GetBuildType() == IBuilderTask::BuildType::MEX)  // batch18k [HOME GROUND] behind base, even home-only
+					&& (inflMap->GetEnemyInflAt(buildPos) < INFL_EPS) && CCombatTask::IsHomeGround(circuit, buildPos))
+				{
+					sqRangeB = std::max(sqRangeB, SQUARE(CCombatTask::GetHomeGroundRadius(circuit)));
+				}
+
+				if ((basePos.SqDistance2D(testPos) > sqRangeB)
+					|| (basePos.SqDistance2D(buildPos) > sqRangeB)  // [COMM WATCH2] the job itself must be inside too
 					|| !terrainMgr->CanReachAt(unit, buildPos, cdef->GetBuildDistance())  // ensure that path always exists
 					|| (inflMap->GetInfluenceAt(testPos) < -INFL_EPS))  // safety check
 				{
@@ -1353,6 +1633,66 @@ IBuilderTask* CBuilderManager::MakeCommTask(CCircuitUnit* unit, const CQueryCost
 		}
 	}
 
+	{  // [HGCHK] batch18k2 test-only: why extractor jobs beyond the normal radius were (not) given - REMOVE BEFORE UPSTREAM
+		struct SHg { int last = 0, n = 0, assign = 0, notHG = 0, notHGm = 0, infl = 0, unsafe = 0, reach = 0, ok = 0, picked = 0, inR = 0, calls = 0; };
+		static std::map<int, SHg> barbHg;
+		SHg& hc = barbHg[circuit->GetSkirmishAIId()];
+		++hc.calls;
+		const float hgR = CCombatTask::GetHomeGroundRadius(circuit);
+		for (const IBuilderTask* c : buildTasks[(int)IBuilderTask::BuildType::MEX]) {
+			const AIFloat3& cp = c->GetPosition();
+			if (!geom::is_valid(cp) || (basePos.SqDistance2D(cp) > SQUARE(hgR))) {
+				continue;
+			}
+			++hc.inR;
+			if (basePos.SqDistance2D(cp) <= sqMaxBaseRange) {
+				continue;
+			}
+			++hc.n;
+			if (c == task) {
+				++hc.picked;
+			}
+			const int ci = metalMgr->FindNearestCluster(cp);
+			const AIFloat3& tp = (ci < 0) ? cp : clusters[ci].position;
+			const bool hgS = CCombatTask::IsHomeGround(circuit, cp);
+			if (hgS && !CCombatTask::IsHomeGround(circuit, cp, true)) {
+				++hc.notHGm;  // only enemy units are closer: 18k refused it, 18k2 allows it
+			}
+			if (!c->CanAssignTo(unit)) {
+				++hc.assign;
+			} else if (!hgS) {
+				++hc.notHG;
+			} else if (inflMap->GetEnemyInflAt(cp) >= INFL_EPS) {
+				++hc.infl;
+			} else if (inflMap->GetInfluenceAt(tp) < -INFL_EPS) {
+				++hc.unsafe;
+			} else if (!terrainMgr->CanReachAt(unit, cp, cdef->GetBuildDistance())) {
+				++hc.reach;
+			} else {
+				++hc.ok;
+			}
+		}
+		if (frame - hc.last >= FRAMES_PER_SEC * 30) {
+			circuit->LOG("[HGCHK] ai=%d t=%d:%02d calls=%d radius=%.0f inR=%d n=%d | assign=%d notHG=%d (notHGm=%d) infl=%d unsafe=%d reach=%d ok=%d picked=%d",
+					circuit->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60, hc.calls, sqrtf(sqMaxBaseRange), hc.inR, hc.n,
+					hc.assign, hc.notHG, hc.notHGm, hc.infl, hc.unsafe, hc.reach, hc.ok, hc.picked);
+			hc = SHg();
+			hc.last = frame;
+		}
+	}
+	if ((task != nullptr) && (task->GetBuildType() == IBuilderTask::BuildType::MEX) && geom::is_valid(task->GetPosition())
+		&& (basePos.SqDistance2D(task->GetPosition()) > sqMaxBaseRange) && CCombatTask::IsHomeGround(circuit, task->GetPosition()))
+	{  // [HOME GROUND] batch18k test-only log - REMOVE BEFORE UPSTREAM
+
+		static std::set<const void*> barbHgLogged;
+		if (barbHgLogged.insert((const void*)task).second) {
+			circuit->LOG("[HOME GROUND] ai=%d t=%d:%02d mex at %.0f from base (radius %.0f, quiet=%d)", circuit->GetSkirmishAIId(),
+					frame / 1800, (frame / 30) % 60, basePos.distance2D(task->GetPosition()), sqrtf(sqMaxBaseRange), barbCommQuiet ? 1 : 0);
+		}
+	}
+	BarbPickProbe(circuit, this, unit, task, 0, query,
+			((barbCommMexR > 0.f) && barbCommQuiet) ? std::max(sqMaxBaseRange, SQUARE(barbCommMexR)) : sqMaxBaseRange);  // batch18c [BOP]; batch18d
+
 	return const_cast<IBuilderTask*>(task);
 }
 
@@ -1392,8 +1732,15 @@ IBuilderTask* CBuilderManager::MakeBuilderTask(CCircuitUnit* unit, const CQueryC
 		}
 	}
 
+	{  // batch18o2 [OWN FIVE] + [CONTEST ONE] the worker that asked takes the safe-spot (or contest) job itself
+		IBuilderTask* barbSpot = economyMgr->BarbHomeSpots(unit);
+		if ((barbSpot != nullptr) && barbSpot->CanAssignTo(unit)) {
+			return barbSpot;
+		}
+	}
 	// FIXME: MakeEconomyTasks doesn't check CanAssignTo() and may create task irrelevant for unit
 	/*task = */economyMgr->MakeEconomyTasks(pos, unit);
+
 //	if (task != nullptr) {
 //		return const_cast<IBuilderTask*>(task);
 //	}
@@ -1501,6 +1848,7 @@ IBuilderTask* CBuilderManager::MakeBuilderTask(CCircuitUnit* unit, const CQueryC
 		task = CreateBuilderTask(pos, unit);
 	}
 
+	BarbPickProbe(circuit, this, unit, task, 2, query, 0.f);  // batch18c [BOP]
 	return const_cast<IBuilderTask*>(task);
 }
 
@@ -1512,11 +1860,13 @@ IBuilderTask* CBuilderManager::CreateBuilderTask(const AIFloat3& position, CCirc
 	}
 
 	CEconomyManager* ecoMgr = circuit->GetEconomyManager();
+	CEconomyManager::BarbESrc(circuit->GetSkirmishAIId(), 4);  // batch18i [EGATE] idle fallback
 	IBuilderTask* task = ecoMgr->UpdateEnergyTasks(position, unit);
 	if (task != nullptr) {
 		return task;
 	}
 	task = ecoMgr->UpdateReclaimTasks(position, unit, false);
+
 //	if (task != nullptr) {
 //		return task;
 //	}
@@ -1694,8 +2044,10 @@ void CBuilderManager::UpdateAreaUsers()
 		}
 	}
 	for (IBuilderTask* task : removeTasks) {
+		barbAbortWhy = "no-builder-in-area";  // batch18o
 		AbortTask(task);
 	}
+
 }
 
 void CBuilderManager::Load(std::istream& is)

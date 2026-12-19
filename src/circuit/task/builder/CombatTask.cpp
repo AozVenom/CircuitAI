@@ -19,6 +19,8 @@
 #include "map/OpponentHeatMap.h"  // [EXPOSURE]
 #include "module/EconomyManager.h"  // [HOME RESERVE]
 #include "module/BuilderManager.h"  // [COMM WATCH]
+#include "module/FactoryManager.h"  // batch18k4
+
 #include "task/builder/BuilderTask.h"  // [COMM WATCH]
 #include "scheduler/Scheduler.h"  // [COMM WATCH]
 #include <vector>  // [COMM WATCH]
@@ -82,8 +84,12 @@ void CCombatTask::Update()
 	}
 }
 
+static bool BarbCommEarly(CCircuitAI* c);  // batch18o4 [COMM EARLY LEASH]
+static float BarbCommEarlyR(CCircuitAI* c, CCircuitUnit* u);
+
 void CCombatTask::Execute(CCircuitUnit* unit)
 {
+
 	CCircuitAI* circuit = manager->GetCircuit();
 	const int frame = circuit->GetLastFrame();
 	const AIFloat3& pos = unit->GetPos(frame);
@@ -111,6 +117,16 @@ void CCombatTask::Execute(CCircuitUnit* unit)
 				: AIFloat3(AIFloat3(GetTarget()->GetVel()).Normalize2D() * 300.f);
 		AIFloat3 leadPos = position + lead;
 		CTerrainManager::CorrectPosition(leadPos);
+		if (cdef->IsRoleComm() && BarbCommEarly(circuit)) {  // batch18o4 [COMM EARLY LEASH] no chasing past the early leash
+			const AIFloat3& bp = circuit->GetSetupManager()->GetBasePos();
+			const float er = BarbCommEarlyR(circuit, unit);
+			const float d = leadPos.distance2D(bp);
+			if (d > er) {
+				leadPos = AIFloat3(bp + (leadPos - bp) * (er / d));
+				CTerrainManager::CorrectPosition(leadPos);
+			}
+		}
+
 		TRY_UNIT(circuit, unit,
 			unit->CmdMoveTo(leadPos, UNIT_COMMAND_OPTION_RIGHT_MOUSE_KEY, frame + FRAMES_PER_SEC * 60);
 		)
@@ -175,7 +191,36 @@ static bool BarbOffCT(const CCircuitAI* c, const char* name)  // batch17o: set =
 	const std::string list = std::string(",") + v + ",";
 	return list.find(",ai" + std::to_string(c->GetSkirmishAIId()) + ",") != std::string::npos;
 }
+// batch18o4 [COMM EARLY LEASH] the early game: no T2 factory yet and before BARB_COMM_EARLY_MIN minutes
+static bool BarbCommEarly(CCircuitAI* c)
+{
+	if (BarbOffCT(c, "BARB_NO_COMM_EARLY_LEASH") || (c->GetFactoryManager()->GetNoT1FacCount() > 0)) {
+		return false;
+	}
+	return c->GetLastFrame() < (int)(FRAMES_PER_SEC * 60 * BarbEnvF("BARB_COMM_EARLY_MIN", 15.f));
+}
+static float BarbCommEarlyR(CCircuitAI* c, CCircuitUnit* u)
+{
+	return std::min(CCombatTask::GetCommSafeRadius(c, u), BarbEnvF("BARB_COMM_EARLY_R", 650.f));
+}
+static bool BarbEscapeHome(CCircuitAI* c)  // batch18o5 [ESCAPE HOME] early game: escape to the safety of the base
+{
+	if (BarbOffCT(c, "BARB_NO_ESCAPE_HOME")) {
+		return false;
+	}
+	if (getenv("BARB_ESCAPE_HOME_EARLY_ONLY") == nullptr) {
+		return true;  // batch18o5b all game
+	}
+	if (c->GetFactoryManager()->GetNoT1FacCount() > 0) {
+		return false;
+	}
+	return c->GetLastFrame() < (int)(FRAMES_PER_SEC * 60 * BarbEnvF("BARB_COMM_EARLY_MIN", 15.f));
+
+}
+
+
 bool BarbCommEscape(CCircuitAI* c, AIFloat3* pos)  // batch17o: used by RetreatTask
+
 {
 	auto it = commEscapes.find(c->GetSkirmishAIId());
 	if ((it == commEscapes.end()) || (c->GetLastFrame() > it->second.until) || !geom::is_valid(it->second.pos)) {
@@ -210,11 +255,68 @@ int BarbEndgameLevelPub(CCircuitAI* c)  // batch17o5b: for the air code
 
 // [SAFE RADIUS] Starts tight (tighter for exposed spawns), widens with porc near base, game time and
 // quiet time (no enemies at base), collapses while the base is under attack. Recomputed every 2s per AI.
+static std::map<int, bool> barbCommQuiet;  // batch18d: ai -> quiet for 2+ min
+bool CCombatTask::IsCommQuiet(CCircuitAI* circuit)
+{
+	auto it = barbCommQuiet.find(circuit->GetSkirmishAIId());
+	return (it == barbCommQuiet.end()) || it->second;
+}
+float CCombatTask::GetCommMexRadius(CCircuitAI* circuit)  // batch18d [COMM MEX]
+{
+	if (BarbOffCT(circuit, "BARB_NO_COMM_MEX")) {
+		return 0.f;
+	}
+	const char* v = getenv("BARB_COMM_MEX_R");
+	return (v != nullptr) ? (float)atof(v) : 1500.f;
+}
+
+void BarbHomeIntrusion(CCircuitAI* c, const AIFloat3& pos, const char* who);  // CircuitAI.cpp batch18k3 [HG DEFEND]
+// [HOME GROUND] batch18k: where the known enemies are (seen armed units, known buildings), remembered a while
+
+struct SBarbEnemyPt {
+	AIFloat3 pos;
+	int frame;
+	bool isStatic;  // batch18k2
+};
+
+static std::map<int, std::vector<SBarbEnemyPt>> barbEnemyPts;
+float CCombatTask::GetHomeGroundRadius(CCircuitAI* circuit)
+{
+	return BarbOffCT(circuit, "BARB_NO_HOME_GROUND") ? 0.f : BarbEnvF("BARB_COMM_HOME_MEX_R", 1150.f);
+}
+bool CCombatTask::IsHomeGround(CCircuitAI* circuit, const AIFloat3& pos, bool withMobile)
+{
+	withMobile = withMobile || (BarbEnvF("BARB_HOME_GROUND_MOBILE", 0.f) > 0.f);  // batch18k2: default buildings only
+
+	const float r = GetHomeGroundRadius(circuit);
+	if ((r <= 0.f) || (circuit->GetFactoryManager()->GetFactoryCount() == 0)) {  // batch18k4: not before the first factory
+		return false;
+	}
+
+	const AIFloat3& basePos = circuit->GetSetupManager()->GetBasePos();
+	if (pos.SqDistance2D(basePos) > SQUARE(r)) {
+		return false;
+	}
+	const int frame = circuit->GetLastFrame();
+	const int mem = FRAMES_PER_SEC * (int)BarbEnvF("BARB_HOME_GROUND_MEM", 180.f);
+	for (const SBarbEnemyPt& e : barbEnemyPts[circuit->GetSkirmishAIId()]) {
+		if ((frame - e.frame <= mem) && (e.isStatic || withMobile) && (pos.SqDistance2D(e.pos) < basePos.SqDistance2D(e.pos))) {
+
+			return false;  // closer to this enemy than our base is: not behind us
+		}
+	}
+	return true;
+}
+
 float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 {
+
 	struct SSafe {
 		int frame = -100000;
 		int lastPressure = -FRAMES_PER_SEC * 120;  // start "quiet"
+		int lastNear = -FRAMES_PER_SEC * 600;  // batch18h [COMM HOME] last armed enemy seen within COMM_HOME_R of base
+		int barbWas = -1;  // batch18h: last logged state
+
 		float radius = 600.f;
 		int anchor = -1;
 	};
@@ -253,6 +355,68 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 		if (pressure > 150.f) {
 			s.lastPressure = frame;
 		}
+		{  // [HOME GROUND] batch18k: refresh the known enemy points (dedupe within 400, cap 64)
+			std::vector<SBarbEnemyPt>& pts = barbEnemyPts[circuit->GetSkirmishAIId()];
+			const int mem = FRAMES_PER_SEC * (int)BarbEnvF("BARB_HOME_GROUND_MEM", 180.f);
+			pts.erase(std::remove_if(pts.begin(), pts.end(), [frame, mem](const SBarbEnemyPt& e) { return frame - e.frame > mem; }), pts.end());
+			for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+				const CEnemyUnit* e = ekv.second;
+				if (e->IsHidden()) continue;
+				const CCircuitDef* ed = e->GetCircuitDef();
+				const bool isStatic = (ed != nullptr) && !ed->IsMobile();
+				if (!isStatic && (!e->IsInRadarOrLOS() || ((ed != nullptr) && !ed->IsAttacker()))) continue;
+				const AIFloat3& ep = e->GetPos();
+				if (ep.SqDistance2D(basePos) > SQUARE(4000.f)) continue;
+				if (isStatic && (ep.SqDistance2D(basePos) < SQUARE(GetHomeGroundRadius(circuit)))) continue;  // batch18k3: intruder building
+
+				bool merged = false;
+				for (SBarbEnemyPt& p : pts) {
+					if ((p.isStatic == isStatic) && (p.pos.SqDistance2D(ep) < SQUARE(400.f))) {  // batch18k2: keep kinds apart
+						p.pos = ep;
+						p.frame = frame;
+						merged = true;
+						break;
+					}
+				}
+				if (!merged && (pts.size() < 96)) {
+					pts.push_back({ep, frame, isStatic});
+				}
+
+			}
+		}
+		if (!BarbOffCT(circuit, "BARB_NO_HG_DEFEND") && (GetHomeGroundRadius(circuit) > 0.f)) {  // [HG DEFEND] batch18k3
+			for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+				const CEnemyUnit* e = ekv.second;
+				if (e->IsHidden()) continue;
+				const CCircuitDef* ed = e->GetCircuitDef();
+				const bool isStatic = (ed != nullptr) && !ed->IsMobile();
+				if ((!isStatic && !e->IsInRadarOrLOS()) || ((ed != nullptr) && ed->IsAbleToFly())) continue;
+				const AIFloat3& ep = e->GetPos();
+				if ((ep.SqDistance2D(basePos) < SQUARE(400.f)) || !IsHomeGround(circuit, ep)) continue;
+				BarbHomeIntrusion(circuit, ep, (ed != nullptr) ? ed->GetDef()->GetName() : "radar");
+			}
+		}
+		// [COMM HOME] batch18h: any armed mobile enemy in the home ring counts for the commander's extractor trips
+
+
+		const float barbHomeR = BarbEnvF("BARB_COMM_HOME_R", 2000.f);
+		float barbNearSq = std::numeric_limits<float>::max();
+		const char* barbNearName = "-";
+		for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+			const CEnemyUnit* e = ekv.second;
+			if (e->IsHidden() || !e->IsInRadarOrLOS()) continue;
+			const CCircuitDef* ed = e->GetCircuitDef();
+			if ((ed != nullptr) && (!ed->IsMobile() || !ed->IsAttacker())) continue;
+			const float sq = e->GetPos().SqDistance2D(basePos);
+			if (sq < SQUARE(barbHomeR)) {
+				s.lastNear = frame;
+				if (sq < barbNearSq) {
+					barbNearSq = sq;
+					barbNearName = (ed != nullptr) ? ed->GetDef()->GetName() : "radar";
+				}
+			}
+		}
+
 
 		int defNear = 0, comms = 0;
 		std::vector<int> commIds;  // [COMM WATCH]
@@ -281,6 +445,17 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 
 		const float minute = frame / (FRAMES_PER_SEC * 60.f);
 		const float quietMin = (frame - s.lastPressure) / (FRAMES_PER_SEC * 60.f);
+		const bool barbHomeOk = BarbOffCT(circuit, "BARB_NO_COMM_HOME")
+				|| (frame - s.lastNear >= FRAMES_PER_SEC * BarbEnvF("BARB_COMM_HOME_HOLD", 60.f));  // batch18h
+		const bool barbQuiet = (quietMin >= 2.f) && barbHomeOk;
+		barbCommQuiet[circuit->GetSkirmishAIId()] = barbQuiet;  // batch18d; batch18h adds the home-ring check
+		if ((int)barbQuiet != s.barbWas) {  // test-only log
+			s.barbWas = (int)barbQuiet;
+			circuit->LOG("[COMM HOME] ai=%d f=%d trips=%s quietMin=%.1f nearest=%s@%.0f", circuit->GetSkirmishAIId(), frame,
+					barbQuiet ? "allowed" : "home-only", quietMin, barbNearName,
+					(barbNearSq < std::numeric_limits<float>::max()) ? std::sqrt(barbNearSq) : -1.f);
+		}
+
 		float r = exposed ? 600.f : 800.f;
 		r += std::min(800.f, 100.f * defNear);                      // porc near base widens it
 		r += std::min(800.f, std::max(0.f, minute - 4.f) * 100.f);   // later game widens it
@@ -290,6 +465,54 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 			r *= 0.75f;                                             // recovering
 		}
 		s.radius = std::max(500.f, std::min(2500.f, r));
+		if (BarbCommEarly(circuit)) {  // batch18o4 [COMM EARLY LEASH] hurt and outnumbered away from base: fall back
+			const float hpLine = BarbEnvF("BARB_COMM_EARLY_HP", 0.8f);
+			for (int cid : commIds) {
+				CCircuitUnit* cu = circuit->GetTeamUnit(cid);
+				if ((cu == nullptr) || (cu->GetTask() == nullptr) || (cu->GetTask()->GetType() == IUnitTask::Type::RETREAT)) {
+					continue;
+				}
+				const float hp = cu->GetHealthPercent();
+				const AIFloat3 cp = cu->GetPos(frame);
+				if ((hp >= hpLine) || (cp.SqDistance2D(basePos) < SQUARE(350.f))) {
+					continue;
+				}
+				float foe = 0.f;
+				for (const auto& ekv : circuit->GetMapManager()->GetHostileUnits()) {
+					const CEnemyUnit* e = ekv.second;
+					if (e->IsHidden() || !e->IsInRadarOrLOS()) continue;
+					const CCircuitDef* ed = e->GetCircuitDef();
+					if ((ed != nullptr) && !ed->IsAttacker()) continue;
+					if (e->GetPos().SqDistance2D(cp) < SQUARE(700.f)) {
+						foe += ((ed != nullptr) && ed->IsRoleComm()) ? std::min(e->GetCost(), 300.f) : std::max(e->GetCost(), 50.f);
+					}
+				}
+				float own = 0.f;
+				for (const auto& ukv : circuit->GetTeamUnits()) {
+					CCircuitUnit* u = ukv.second;
+					CCircuitDef* d = u->GetCircuitDef();
+					if ((d == nullptr) || d->IsRoleComm() || !d->IsAttacker() || !u->IsFinished()) continue;
+					if (u->GetPos(frame).SqDistance2D(cp) < SQUARE(700.f)) {
+						own += d->GetCostM();
+					}
+				}
+				if (foe <= own) {
+					continue;
+				}
+				circuit->LOG("[COMM EARLY LEASH] ai=%d t=%d:%02d retreat: hp=%.2f dist=%.0f foe=%.0f own=%.0f task=%d",
+						circuit->GetSkirmishAIId(), frame / 1800, (frame / 30) % 60, hp, cp.distance2D(basePos), foe, own,
+						(int)cu->GetTask()->GetType());  // test-only - REMOVE BEFORE UPSTREAM
+				circuit->GetScheduler()->RunJobAfter(CScheduler::GameJob([circuit, cid]() {
+					CCircuitUnit* unit = circuit->GetTeamUnit(cid);
+					if ((unit == nullptr) || (unit->GetTask() == nullptr) || (unit->GetTask()->GetType() == IUnitTask::Type::RETREAT)) {
+						return;
+					}
+					CBuilderManager* bm = circuit->GetBuilderManager();
+					bm->AssignTask(unit, bm->EnqueueRetreat());
+				}), 1);
+			}
+		}
+
 		// [COMM WATCH] A commander whose build/reclaim job lies outside its safe radius (the radius shrank
 		// under attack after the job was given, or a reclaim job wandered off) gets a new job inside it.
 		// Before: commanders died 700-1400 from base to enemy turrets/commanders while reclaiming or building.
@@ -305,7 +528,13 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 			}
 			const float cr = ((s.anchor < 0) || (cid == s.anchor)) ? s.radius : std::min(3500.f, s.radius * 2.f);
 			const AIFloat3& tp = bt->GetPosition();
-			const bool farJob = geom::is_valid(tp) && ((tp.SqDistance2D(basePos) > SQUARE(cr + 250.f))
+			const float barbMexR = ((bty == IBuilderTask::BuildType::MEX) && barbCommQuiet[circuit->GetSkirmishAIId()])  // batch18h
+
+					? GetCommMexRadius(circuit) : 0.f;  // batch18d [COMM MEX] home-ring extractor while quiet
+			const float barbHomeR = ((bty == IBuilderTask::BuildType::MEX) && geom::is_valid(tp) && IsHomeGround(circuit, tp))
+					? GetHomeGroundRadius(circuit) : 0.f;  // batch18k [HOME GROUND] behind base: no recall
+			const bool farJob = geom::is_valid(tp) && ((tp.SqDistance2D(basePos) > SQUARE(std::max(std::max(cr, barbMexR), barbHomeR) + 250.f))
+
 					|| BarbCommAvoid(circuit, tp));  // batch17o6 [COMM AVOID] a job where it was just hit
 
 			const bool isCollect = (bty == IBuilderTask::BuildType::RECLAIM) || (bty == IBuilderTask::BuildType::RESURRECT)
@@ -476,7 +705,16 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 				CThreatMap* threatMap = circuit->GetThreatMap();
 				CCircuitUnit* anchorU = (s.anchor >= 0) ? circuit->GetTeamUnit(s.anchor) : nullptr;
 				const AIFloat3 from = (anchorU != nullptr) ? anchorU->GetPos(frame) : basePos;
-				const float away = BarbEnvF("BARB_ESCAPE_AWAY", 1800.f);
+				const bool barbHome = BarbEscapeHome(circuit);  // batch18o5 [ESCAPE HOME]
+				const float away = barbHome ? BarbEnvF("BARB_ESCAPE_HOME_AWAY", 800.f) : BarbEnvF("BARB_ESCAPE_AWAY", 1800.f);
+				const AIFloat3 barbStart = circuit->GetSetupManager()->GetStartPos();
+				const AIFloat3 barbCtr = CTerrainManager::GetTerrainCenter();
+				const float bbx = barbStart.x - barbCtr.x;  // towards the safe side (away from the map centre)
+				const float bbz = barbStart.z - barbCtr.z;
+				const float bbl = sqrtf(bbx * bbx + bbz * bbz);
+				const float barbHomeR = BarbEnvF("BARB_ESCAPE_HOME_R", 1200.f);
+				const float barbHomePen = BarbEnvF("BARB_ESCAPE_HOME_PEN", 2000.f);
+
 				float best = std::numeric_limits<float>::max();
 				AIFloat3 bestPos = -RgtVector;
 				const bool lavaMap = circuit->GetTerrainManager()->IsWaterAVoid();  // batch17L [LAVA] water is lava (or void)
@@ -491,7 +729,19 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 					const float d = p.distance2D(from);
 					if (d > 6000.f) return;
 					const float thr = std::max(0.f, threatMap->GetBuilderThreatAt(p));
-					const float score = thr * 10.f + d * 0.001f - bonus;
+					float score = thr * 10.f + d * 0.001f - bonus;
+					if (barbHome) {  // batch18o5 [ESCAPE HOME] stay at home, on the safe side
+						const float dS = p.distance2D(barbStart);
+						if (dS > barbHomeR) {
+							score += barbHomePen + (dS - barbHomeR);
+						}
+						if ((bbl > 500.f) && (dS > 450.f)
+							&& (((p.x - barbStart.x) * bbx + (p.z - barbStart.z) * bbz) / (dS * bbl) < -0.3f))
+						{
+							score += 1000.f;  // towards the map centre
+						}
+					}
+
 					if (score < best) {
 						best = score;
 						bestPos = p;
@@ -511,6 +761,16 @@ float CCombatTask::GetCommSafeRadius(CCircuitAI* circuit, CCircuitUnit* unit)
 					const float a = ang0 + 0.785398f * (float)k;
 					consider(AIFloat3(from.x + 2000.f * cosf(a), from.y, from.z + 2000.f * sinf(a)), 0.f);
 				}
+				if (barbHome && (bbl > 500.f)) {  // batch18o5 [ESCAPE HOME] spots on the safe side of the base
+					const float aB = atan2f(bbz, bbx);
+					for (int k = -2; k <= 2; ++k) {
+						for (float rr : {450.f, 750.f}) {
+							const float a = aB + 0.6f * (float)k;
+							consider(AIFloat3(barbStart.x + rr * cosf(a), barbStart.y, barbStart.z + rr * sinf(a)), 0.3f);
+						}
+					}
+				}
+
 				if (geom::is_valid(bestPos)) {
 					ce.pos = bestPos;
 				}
@@ -734,11 +994,21 @@ bool CCombatTask::IsCommLeashed(CCircuitAI* circuit, CCircuitUnit* unit, CEnemyI
 	if ((target == nullptr) || !unit->GetCircuitDef()->IsRoleComm()) {
 		return false;
 	}
+	if (BarbCommEarly(circuit)) {  // batch18o4 [COMM EARLY LEASH] tight leash, no chasing intruders to the home-ground edge
+		return target->GetPos().SqDistance2D(circuit->GetSetupManager()->GetBasePos()) > SQUARE(BarbCommEarlyR(circuit, unit));
+	}
+
 	const AIFloat3& basePos = circuit->GetSetupManager()->GetBasePos();
 	if (target->GetPos().SqDistance2D(basePos) <= SQUARE(GetCommSafeRadius(circuit, unit))) {  // [SAFE RADIUS] was COMM_LEASH
 		return false;
 	}
+	if (!BarbOffCT(circuit, "BARB_NO_HG_DEFEND") && IsHomeGround(circuit, target->GetPos())  // [HG DEFEND] batch18k3
+		&& ((target->GetCircuitDef() == nullptr) || !target->GetCircuitDef()->IsRoleComm()))
+	{
+		return false;  // fight intruders behind our base, but not an enemy commander
+	}
 	return true;
+
 }
 
 } // namespace circuit

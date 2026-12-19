@@ -14,6 +14,8 @@
 #include "unit/CircuitUnit.h"
 #include "CircuitAI.h"
 #include "util/Profiler.h"
+#include "task/builder/BuilderTask.h"  // batch18o2 [T2 KEEP]
+
 
 namespace circuit {
 
@@ -139,8 +141,15 @@ void ITaskModule::Update()
 			// NOTE: IFighterTask.timeout = 0
 			int frame = task->GetLastTouched();
 			int timeout = task->GetTimeout();
-			if ((frame != -1) && (timeout > 0) && (lastFrame - frame >= timeout)) {
+			extern bool BarbT2Keep(const IBuilderTask* t, bool atHomeOnly, const char* why);  // batch18o2 [T2 KEEP]
+			if ((frame != -1) && (timeout > 0) && (lastFrame - frame >= timeout)
+				&& !((task->GetType() == IUnitTask::Type::BUILDER) && (static_cast<IBuilderTask*>(task)->GetTarget() != nullptr)
+					&& BarbT2Keep(static_cast<IBuilderTask*>(task), false, "timeout")))
+			{
+
+				{ extern const char* barbAbortWhy; barbAbortWhy = "timeout"; }  // batch18o [FAC ABORT]
 				AbortTask(task);
+
 			} else {
 				task->Update();
 			}

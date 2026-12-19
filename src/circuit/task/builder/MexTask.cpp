@@ -18,6 +18,7 @@
 #include "spring/SpringMap.h"
 
 #include "AISCommands.h"
+#include "Log.h"  // batch18i2
 
 namespace circuit {
 
@@ -45,43 +46,78 @@ CBMexTask::~CBMexTask()
 {
 }
 
+// [MGATE] batch18i test-only: why a builder may (not) take an extractor job - REMOVE BEFORE UPSTREAM
+namespace {
+struct SBarbMGate {
+	int last = 0, calls = 0, build = 0, bp = 0, energy = 0, solo = 0, guard = 0, att = 0, freeG = 0, def = 0, esc = 0;
+};
+std::map<int, SBarbMGate> barbMGate;
+}  // namespace
+
 bool CBMexTask::CanAssignTo(CCircuitUnit* unit) const
 {
+	SBarbMGate& mg = barbMGate[manager->GetCircuit()->GetSkirmishAIId()];  // batch18i
+	{
+		CCircuitAI* c = manager->GetCircuit();
+		const int f = c->GetLastFrame();
+		if (f - mg.last >= FRAMES_PER_SEC * 30) {
+			c->LOG("[MGATE] ai=%d t=%d:%02d calls=%d | no: build=%d bp=%d energy=%d solo=%d guard=%d | yes: att=%d free=%d def=%d esc=%d",
+					c->GetSkirmishAIId(), f / (FRAMES_PER_SEC * 60), (f / FRAMES_PER_SEC) % 60, mg.calls,
+					mg.build, mg.bp, mg.energy, mg.solo, mg.guard, mg.att, mg.freeG, mg.def, mg.esc);
+			mg = SBarbMGate();
+			mg.last = f;
+		}
+		++mg.calls;
+	}
 	// can unit build at all
 	const CCircuitDef* cdef = unit->GetCircuitDef();
 	if (((target == nullptr) || !cdef->IsAbleToAssist() || unit->IsAttrSolo()) && !cdef->CanBuild(buildDef)) {
+		++mg.build;  // batch18i
 		return false;
 	}
+
 	// is extra buildpower required?
 	CCircuitAI* circuit = manager->GetCircuit();
 	CEconomyManager* economyMgr = circuit->GetEconomyManager();
 	if (cost.metal < buildPower.metal * buildDef->GetGoalBuildTime(economyMgr->GetAvgMetalIncome())) {  // upper metal bound
+		++mg.bp;  // batch18i
 		return false;
 	}
+
 	// energy income check
 	if ((target == nullptr) && !economyMgr->IsEnoughEnergyIncome(buildDef, cdef)
 		&& !economyMgr->IsEnoughEnergy(this, cdef, 0.8f))  // lower energy bound
 	{
+		++mg.energy;  // batch18i
 		return false;
 	}
+
 	// solo/initiator check
 	if (unit->IsAttrSolo() && (initiator != unit) && ((initiator != nullptr) || (target != nullptr))) {
+		++mg.solo;  // batch18i
 		return false;
 	}
 
 	if (unit->GetCircuitDef()->IsAttacker()) {
+		++mg.att;  // batch18i
 		return true;
 	}
+
 	CMilitaryManager* militaryMgr = circuit->GetMilitaryManager();
 	if ((militaryMgr->GetGuardTaskNum() == 0) || (circuit->GetLastFrame() > militaryMgr->GetGuardFrame())) {
+		++mg.freeG;  // batch18i
 		return true;
 	}
 	int cluster = circuit->GetMetalManager()->FindNearestCluster(buildPos);
 	if ((cluster < 0) || militaryMgr->HasDefence(cluster)) {
+		++mg.def;  // batch18i
 		return true;
 	}
 	IUnitTask* guard = militaryMgr->GetGuardTask(unit);
-	return (guard != nullptr) && !guard->GetAssignees().empty();
+	const bool barbEsc = (guard != nullptr) && !guard->GetAssignees().empty();  // batch18i
+	++(barbEsc ? mg.esc : mg.guard);
+	return barbEsc;
+
 }
 
 void CBMexTask::Cancel()
@@ -144,7 +180,9 @@ bool CBMexTask::Reevaluate(CCircuitUnit* unit)
 		auto closeTask = [this, circuit]() {
 			circuit->GetEconomyManager()->SetOpenMexSpot(spotId, true);
 			spotId = 0;  // prevent spot opening on Cancel
+			{ extern const char* barbAbortWhy; barbAbortWhy = "ally-mex"; }  // batch18q [MEX FLOW]
 			manager->AbortTask(this);
+
 			return false;
 		};
 		if (circuit->GetTerrainManager()->IsZoneAlly(buildPos)) {

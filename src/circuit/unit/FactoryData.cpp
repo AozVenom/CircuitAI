@@ -54,6 +54,8 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 {
 	std::vector<CCircuitDef::Id> availFacs;
 	std::map<CCircuitDef::Id, float> percents;
+	std::map<CCircuitDef::Id, float> barbArea;  // [FAC PICK] batch18e2: largest-area percent of each candidate
+
 	CFactoryManager* factoryMgr = circuit->GetFactoryManager();
 	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
 	SAreaData* areaData = terrainMgr->GetAreaData();
@@ -125,8 +127,10 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 			const float speedPercent = sfac.mapSpeedPerc;
 			const float mapPercent = (mtId < 0) ? airMapPerc : mobileType[mtId].areaLargest->percentOfMap;
 			percents[defId] = offset + importance * (mapPercent + speedPercent);
+			barbArea[defId] = mapPercent;
 		}
 	}
+
 
 	if (availFacs.empty()) {
 		return nullptr;
@@ -162,7 +166,46 @@ CCircuitDef* CFactoryData::GetFactoryToBuild(CCircuitAI* circuit, AIFloat3 posit
 		}
 	}
 
+	if (isStart && (frame < FRAMES_PER_SEC * 300)) {  // [FAC PICK] batch18e2 test-only
+		bool noneOwned = true;
+		for (const auto& kv : allFactories) {
+			if (kv.second.count > 0) {
+				noneOwned = false;
+			}
+		}
+		float bestScore = -1e9f;
+		for (CCircuitDef::Id facId : availFacs) {
+			bestScore = std::max(bestScore, percents[facId]);
+		}
+		const char* forced = getenv("BARB_BO_FAC");  // test-only drill control - REMOVE BEFORE UPSTREAM
+		const char* rule = "score";
+		if (noneOwned) {
+			for (CCircuitDef::Id facId : availFacs) {
+				CCircuitDef* fd = circuit->GetCircuitDef(facId);
+				const std::string nm = fd->GetDef()->GetName();
+				if ((forced != nullptr) && (*forced != 0)) {
+					if (nm == forced) {
+						percents[facId] = bestScore + 1000.f;
+						rule = "forced";
+					}
+				}
+			}
+		}
+		static std::map<int, int> logCount;  // test-only: the first few start choices per AI
+		if (logCount[circuit->GetSkirmishAIId()]++ < 4) {
+			std::string s;
+			for (CCircuitDef::Id facId : availFacs) {
+				char b[96];
+				snprintf(b, sizeof(b), " %s:area=%.0f,score=%.0f", circuit->GetCircuitDef(facId)->GetDef()->GetName(),
+						barbArea[facId], percents[facId]);
+				s += b;
+			}
+			circuit->LOG("[FAC PICK] ai=%d f=%d owned=%d rule=%s%s", circuit->GetSkirmishAIId(), frame, noneOwned ? 0 : 1, rule, s.c_str());
+		}
+	}
+
 	auto cmp = [this, &percents](const CCircuitDef::Id aId, const CCircuitDef::Id bId) {
+
 		if (allFactories[aId].count < allFactories[bId].count) {
 			return true;
 		} else if (allFactories[aId].count > allFactories[bId].count) {

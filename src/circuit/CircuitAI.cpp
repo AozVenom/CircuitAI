@@ -304,8 +304,42 @@ static void BarbMeasureHit(CCircuitAI* c, CCircuitUnit* unit, CEnemyInfo* attack
 	m.leaks.push_back(l);
 }
 
+// [HG DEFEND] batch18k3: an enemy on our home ground (behind the base, see CCombatTask::IsHomeGround) opens or
+// refreshes a leak there, so [LEAK RESP] sends defenders as for a raid on our buildings
+void BarbHomeIntrusion(CCircuitAI* c, const AIFloat3& pos, const char* who)
+{
+	const int frame = c->GetLastFrame();
+	const AIFloat3& base = c->GetSetupManager()->GetBasePos();
+	SBarbMeasure& m = barbMeasure[c->GetSkirmishAIId()];
+	for (SBarbLeak& l : m.leaks) {
+		if ((l.lastPos.SqDistance2D(pos) < SQUARE(BARB_LEAK_JOIN)) || (l.pos.SqDistance2D(pos) < SQUARE(BARB_LEAK_JOIN))) {
+			l.lastHit = frame;
+			l.lastPos = pos;
+			return;
+		}
+	}
+	if (m.leaks.size() >= 6) {
+		return;
+	}
+	SBarbLeak l;
+	l.id = m.nextId++;
+	l.start = l.lastHit = frame;
+	l.hits = 0;
+	l.pos = l.lastPos = pos;
+	l.owner = -1;
+	l.raidPow = l.peakPow = BarbRaidNear(c, pos, 700.f, &l.raidN, &l.speed);
+	l.ownNear = BarbArmyNear(c, pos, 700.f, frame);
+	l.ownHome = BarbArmyNear(c, base, BARB_LEAK_RING, frame);
+	l.who = std::string("hg:") + who;
+	c->LOG("[HG DEFEND] ai=%d id=%d t=%d:%02d x=%.0f z=%.0f distBase=%.0f intruder=%s raidPower=%.0f ownNear=%.0f ownHome=%.0f",
+			c->GetSkirmishAIId(), l.id, frame / 1800, frame % 1800 / 30, pos.x, pos.z, pos.distance2D(base), who,
+			l.raidPow, l.ownNear, l.ownHome);  // test-only - REMOVE BEFORE UPSTREAM
+	m.leaks.push_back(l);
+}
+
 static void BarbMeasureLoss(CCircuitAI* c, CCircuitUnit* unit, CEnemyInfo* attacker)
 {
+
 	const int frame = c->GetLastFrame();
 	if ((attacker == nullptr) && ((unit->GetDamagedFrame() < 0) || (frame - unit->GetDamagedFrame() > FRAMES_PER_SEC * 5))) {
 		return;  // reclaimed or self-destructed, not lost to an enemy
@@ -2030,6 +2064,88 @@ static std::string BarbEnvAI(const char* key, int ai)
 	return (v != nullptr) ? std::string(v) : std::string();
 }
 
+// batch18a [BO] build-order drill log - REMOVE BEFORE UPSTREAM
+static bool BarbBoOn(int ai)
+{
+	const char* v = getenv("BARB_BOLOG");
+	if ((v == nullptr) || (strcmp(v, "0") == 0)) {
+		return false;
+	}
+	if (strncmp(v, "ai", 2) != 0) {
+		return true;
+	}
+	return (std::string(",") + v + ",").find(",ai" + std::to_string(ai) + ",") != std::string::npos;
+}
+static char BarbBoCat(CCircuitAI* c, CCircuitDef* cd, springai::Resource* mRes, springai::Resource* eRes)
+{
+	springai::UnitDef* d = cd->GetDef();
+	if (cd->IsRoleComm()) {
+		return 'K';
+	}
+	if (cd->IsMobile()) {
+		return cd->IsBuilder() ? 'C' : (cd->IsAttacker() ? 'A' : 'R');
+	}
+	if (c->GetFactoryManager()->GetFactoryDef(cd) != nullptr) {
+		return 'F';
+	}
+	if (cd->IsMex()) {
+		return 'M';
+	}
+	if (cd->IsAssist()) {
+		return 'N';
+	}
+	if (d->GetMakesResource(mRes) > 0.f) {
+		return 'X';
+	}
+	if (cd->IsWind() || (d->GetResourceMake(eRes) > 0.f) || (d->GetTidalResourceGenerator(eRes) > 0.f) || (d->GetUpkeep(eRes) < 0.f)) {
+		return 'E';
+	}
+	if (cd->IsAttacker()) {
+		return 'D';
+	}
+	if ((d->GetStorage(mRes) > 0.f) || (d->GetStorage(eRes) > 0.f)) {
+		return 'S';
+	}
+	return 'R';
+}
+static void BarbBoTime(int frame, char* buf, size_t n)
+{
+	snprintf(buf, n, "%d:%02d.%d", frame / 1800, (frame / 30) % 60, (frame % 30) / 3);
+}
+
+std::string BarbBoMexStats(int ai);  // batch18b: EconomyManager.cpp
+std::string BarbBoPickStats(int ai);  // batch18c: BuilderManager.cpp
+static const char* BarbBoBuildName(IBuilderTask::BuildType bt)  // batch18b
+{
+	switch (bt) {
+		case IBuilderTask::BuildType::FACTORY:   return "FACTORY";
+		case IBuilderTask::BuildType::NANO:      return "NANO";
+		case IBuilderTask::BuildType::STORE:     return "STORE";
+		case IBuilderTask::BuildType::PYLON:     return "PYLON";
+		case IBuilderTask::BuildType::ENERGY:    return "ENERGY";
+		case IBuilderTask::BuildType::GEO:       return "GEO";
+		case IBuilderTask::BuildType::GEOUP:     return "GEOUP";
+		case IBuilderTask::BuildType::DEFENCE:   return "DEFENCE";
+		case IBuilderTask::BuildType::BUNKER:    return "BUNKER";
+		case IBuilderTask::BuildType::BIG_GUN:   return "BIGGUN";
+		case IBuilderTask::BuildType::RADAR:     return "RADAR";
+		case IBuilderTask::BuildType::SONAR:     return "SONAR";
+		case IBuilderTask::BuildType::CONVERT:   return "CONVERT";
+		case IBuilderTask::BuildType::MEX:       return "MEX";
+		case IBuilderTask::BuildType::MEXUP:     return "MEXUP";
+		case IBuilderTask::BuildType::REPAIR:    return "REPAIR";
+		case IBuilderTask::BuildType::RECLAIM:   return "RECLAIM";
+		case IBuilderTask::BuildType::RESURRECT: return "RESURRECT";
+		case IBuilderTask::BuildType::RECRUIT:   return "RECRUIT";
+		case IBuilderTask::BuildType::TERRAFORM: return "TERRAFORM";
+		case IBuilderTask::BuildType::PATROL:    return "PATROL";
+		case IBuilderTask::BuildType::GUARD:     return "GUARD";
+		case IBuilderTask::BuildType::COMBAT:    return "COMBAT";
+		case IBuilderTask::BuildType::WAIT:      return "WAITB";
+		default: return "BOTHER";
+	}
+}
+
 static bool BarbPosLogOn(int ai)
 {
 	const char* v = getenv("BARB_POSLOG");
@@ -3347,6 +3463,121 @@ int CCircuitAI::Update(int frame)
 		LOG("[BP LOG] ai=%d min=%d nanos=%d mobileBP=%.0f", skirmishAIId, frame / (FRAMES_PER_SEC * 60), nanos,
 				builderManager->GetBuildPower());
 	}
+	
+	if ((frame > 0) && (economyManager != nullptr) && BarbBoOn(skirmishAIId)) {  // batch18a [BOE] build-order drill
+		springai::Resource* metalRes = economyManager->GetMetalRes();  // batch18a3: the members are null until resign
+		springai::Resource* energyRes = economyManager->GetEnergyRes();
+		if ((frame % (FRAMES_PER_SEC * 30) == 0) && (metalManager != nullptr) && (setupManager != nullptr)) {  // batch18b
+			char tb30[16];
+			BarbBoTime(frame, tb30, sizeof(tb30));
+			const AIFloat3 home = setupManager->GetBasePos();
+			const CMetalData::Metals& spots = metalManager->GetSpots();
+			std::vector<char> ours(spots.size(), 0);
+			for (auto& kv : teamUnits) {
+				if (kv.second->GetCircuitDef()->IsMex() && !kv.second->GetUnit()->IsBeingBuilt()) {
+					const int i = metalManager->FindNearestSpot(kv.second->GetPos(frame));
+					if ((i >= 0) && ((size_t)i < spots.size())) {
+						ours[i] = 1;
+					}
+				}
+			}
+			int cnt[3][3] = {};  // ring x {ours, open, taken}
+			for (size_t i = 0; i < spots.size(); ++i) {
+				const float d = spots[i].position.distance2D(home);
+				const int r = (d < 1500.f) ? 0 : ((d < 2500.f) ? 1 : 2);
+				const int st = ours[i] ? 0 : (metalManager->IsOpenSpot((int)i) ? 1 : 2);
+				++cnt[r][st];
+			}
+			LOG("[BOS] ai=%d t=%s f=%d home=%d/%d/%d near=%d/%d/%d far=%d/%d/%d",
+					skirmishAIId, tb30, frame, cnt[0][0], cnt[0][1], cnt[0][2], cnt[1][0], cnt[1][1], cnt[1][2], cnt[2][0], cnt[2][1], cnt[2][2]);
+			std::map<std::string, int> jobs;
+			for (auto& kv : teamUnits) {
+				CCircuitUnit* u = kv.second;
+				CCircuitDef* cd = u->GetCircuitDef();
+				if (!cd->IsMobile() || !cd->IsBuilder() || u->GetUnit()->IsBeingBuilt()) {
+					continue;
+				}
+				IUnitTask* t = u->GetTask();
+				std::string j;
+				if (t == nullptr) {
+					j = "none";
+				} else if (t->GetType() == IUnitTask::Type::BUILDER) {
+					IBuilderTask* bt = static_cast<IBuilderTask*>(t);
+					const float d = bt->GetTaskPos().distance2D(home);
+					j = std::string(BarbBoBuildName(bt->GetBuildType())) + ((d < 1500.f) ? "@h" : ((d < 2500.f) ? "@n" : "@f"));
+				} else {
+					switch (t->GetType()) {
+						case IUnitTask::Type::IDLE:    j = "idle"; break;
+						case IUnitTask::Type::WAIT:    j = "wait"; break;
+						case IUnitTask::Type::RETREAT: j = "retreat"; break;
+						case IUnitTask::Type::PLAYER:  j = "player"; break;
+						case IUnitTask::Type::FIGHTER: j = "fight"; break;
+						default:                       j = "other"; break;
+					}
+				}
+				if (cd->IsRoleComm()) {
+					j = "C:" + j;
+				}
+				++jobs[j];
+			}
+			std::string js;
+			for (auto& jkv : jobs) {
+				js += " " + jkv.first + "=" + std::to_string(jkv.second);
+			}
+			LOG("[BOC] ai=%d t=%s f=%d%s", skirmishAIId, tb30, frame, js.c_str());
+			LOG("[BOX] ai=%d t=%s f=%d %s", skirmishAIId, tb30, frame, BarbBoMexStats(skirmishAIId).c_str());
+			LOG("[BOP] ai=%d t=%s f=%d mexTasks=%d%s", skirmishAIId, tb30, frame,
+					(int)builderManager->GetTasks(IBuilderTask::BuildType::MEX).size(), BarbBoPickStats(skirmishAIId).c_str());  // batch18c
+		}
+		static std::map<int, float> barbBoWasteM, barbBoWasteE;  // ai -> cumulative overflow
+		if (frame % FRAMES_PER_SEC == 0) {
+			
+			// batch18a2: Economy::GetExcess crashes on this engine - storage full -> income not used this second is lost
+			if (economy->GetCurrent(metalRes) >= 0.99f * economy->GetStorage(metalRes)) {
+				barbBoWasteM[skirmishAIId] += std::max(0.f, economy->GetIncome(metalRes) - economy->GetUsage(metalRes));
+			}
+			if (economy->GetCurrent(energyRes) >= 0.99f * economy->GetStorage(energyRes)) {
+				barbBoWasteE[skirmishAIId] += std::max(0.f, economy->GetIncome(energyRes) - economy->GetUsage(energyRes));
+			}
+		}
+		if (frame % (FRAMES_PER_SEC * 5) == 0) {
+			int bIdle = 0, bBusy = 0, fIdle = 0, fBusy = 0, nanos = 0;
+			float bpIdle = 0.f, bpBusy = 0.f;
+			for (auto& kv : teamUnits) {
+				CCircuitUnit* u = kv.second;
+				CCircuitDef* cd = u->GetCircuitDef();
+				if (!cd->IsBuilder() || u->GetUnit()->IsBeingBuilt()) {
+					continue;
+				}
+				IUnitTask* t = u->GetTask();
+				const IUnitTask::Type tt = (t != nullptr) ? t->GetType() : IUnitTask::Type::NIL;
+				const bool idleTask = (tt == IUnitTask::Type::NIL) || (tt == IUnitTask::Type::IDLE) || (tt == IUnitTask::Type::WAIT);
+				if (cd->IsMobile()) {
+					if (idleTask) {
+						++bIdle;
+						bpIdle += cd->GetBuildSpeed();
+					} else {
+						++bBusy;
+						bpBusy += cd->GetBuildSpeed();
+					}
+				} else if (factoryManager->GetFactoryDef(cd) != nullptr) {
+					auto cmds = u->GetUnit()->GetCurrentCommands();
+					((idleTask || cmds.empty()) ? fIdle : fBusy)++;
+					utils::free_clear(cmds);
+				} else if (cd->IsAssist()) {
+					++nanos;
+				}
+			}
+			char tb[16];
+			BarbBoTime(frame, tb, sizeof(tb));
+			LOG("[BOE] ai=%d t=%s f=%d mInc=%.1f mUse=%.1f mPull=%.1f mCur=%.0f mSto=%.0f mWaste=%.0f eInc=%.0f eUse=%.0f ePull=%.0f eCur=%.0f eSto=%.0f eWaste=%.0f bIdle=%d bBusy=%d bpIdle=%.0f bpBusy=%.0f fIdle=%d fBusy=%d nanos=%d army=%.0f",
+					skirmishAIId, tb, frame, economy->GetIncome(metalRes), economy->GetUsage(metalRes), economy->GetPull(metalRes),
+					economy->GetCurrent(metalRes), economy->GetStorage(metalRes), barbBoWasteM[skirmishAIId],
+					economy->GetIncome(energyRes), economy->GetUsage(energyRes), economy->GetPull(energyRes),
+					economy->GetCurrent(energyRes), economy->GetStorage(energyRes), barbBoWasteE[skirmishAIId],
+					bIdle, bBusy, bpIdle, bpBusy, fIdle, fBusy, nanos, militaryManager->GetArmyCost());
+		}
+	}
 	if (isResigned) {
 		Release(RELEASE_RESIGN);
 		NotifyResign();
@@ -3593,6 +3824,16 @@ int CCircuitAI::Message(int playerId, const char* message)
 
 int CCircuitAI::UnitCreated(CCircuitUnit* unit, CCircuitUnit* builder)
 {
+	
+	if (BarbBoOn(skirmishAIId) && (economyManager != nullptr)) {  // batch18a [BO] build-order drill; batch18a3 guard
+		char tb[16];
+		BarbBoTime(lastFrame, tb, sizeof(tb));
+		CCircuitDef* cd = unit->GetCircuitDef();
+		LOG("[BO] ai=%d t=%s f=%d START %s cat=%c id=%d cost=%.0f by=%s d=%.0f", skirmishAIId, tb, lastFrame, cd->GetDef()->GetName(),
+				BarbBoCat(this, cd, economyManager->GetMetalRes(), economyManager->GetEnergyRes()), unit->GetId(), cd->GetCostM(),
+				(builder != nullptr) ? builder->GetCircuitDef()->GetDef()->GetName() : "-",
+				unit->GetPos(lastFrame).distance2D(setupManager->GetBasePos()));  // batch18b d=
+	}
 	for (auto& module : modules) {
 		module->UnitCreated(unit, builder);
 	}
@@ -3608,6 +3849,14 @@ int CCircuitAI::UnitFinished(CCircuitUnit* unit)
 		return 0;
 	}
 	unit->SetIsFinished();  // TODO: Investigate rezz, plop and capture
+	
+	if (BarbBoOn(skirmishAIId) && (economyManager != nullptr)) {  // batch18a [BO] build-order drill; batch18a3 guard
+		char tb[16];
+		BarbBoTime(lastFrame, tb, sizeof(tb));
+		CCircuitDef* cd = unit->GetCircuitDef();
+		LOG("[BO] ai=%d t=%s f=%d DONE %s cat=%c id=%d cost=%.0f", skirmishAIId, tb, lastFrame, cd->GetDef()->GetName(),
+				BarbBoCat(this, cd, economyManager->GetMetalRes(), economyManager->GetEnergyRes()), unit->GetId(), cd->GetCostM());
+	}
 	if (unit->GetCircuitDef()->IsMobile() && unit->GetCircuitDef()->IsAttacker() && !unit->GetCircuitDef()->IsRoleBuilder()
 		&& !unit->GetCircuitDef()->IsRoleComm())  // [BUILD LOG] test-only - REMOVE BEFORE UPSTREAM
 	{
