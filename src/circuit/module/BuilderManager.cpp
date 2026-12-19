@@ -789,7 +789,15 @@ static void BarbMexFlowLog(CCircuitAI* c)
 	m.nextLog = next;
 }
 
+// batch18s [SAFE LAB] sites chosen (with the frame) and sites that could not be built
+struct SBarbLabSites {
+	std::vector<std::pair<AIFloat3, int>> chosen;
+	std::vector<AIFloat3> bad;
+};
+static std::map<int, SBarbLabSites> barbLabSites;
+
 static size_t GetTasksBarb(CCircuitAI* circuit)
+
 
 {
 	return circuit->GetBuilderManager()->GetTasks(IBuilderTask::BuildType::FACTORY).size();
@@ -815,6 +823,11 @@ AIFloat3 BarbSafeLabPos(CCircuitAI* circuit, CCircuitDef* facDef, CCircuitDef* r
 	bx /= bl;
 	bz /= bl;
 	const int k = circuit->GetFactoryManager()->GetFactoryCount() + (int)GetTasksBarb(circuit);
+	SBarbLabSites& labSites = barbLabSites[circuit->GetSkirmishAIId()];  // batch18s
+	if ((int)labSites.bad.size() >= (int)envF("BARB_SAFE_LAB_FAILS", 2.f)) {
+		return pos;  // its safe zone cannot take a lab: normal placement
+	}
+
 	static const float ang[] = {0.f, 45.f, -45.f, 90.f, -90.f, 22.f, -22.f, 67.f, -67.f};
 	const float dist = envF("BARB_SAFE_LAB_D", 420.f);
 	CTerrainManager* terrainMgr = circuit->GetTerrainManager();
@@ -826,7 +839,21 @@ AIFloat3 BarbSafeLabPos(CCircuitAI* circuit, CCircuitDef* facDef, CCircuitDef* r
 		AIFloat3 p(start.x + dx * dist, start.y, start.z + dz * dist);
 		CTerrainManager::CorrectPosition(p);
 		const AIFloat3 bp = terrainMgr->GetBuildPosition(moveDef, p);
+		bool barbBad = false;  // batch18s skip sites that failed before
+		for (const AIFloat3& b : labSites.bad) {
+			if (geom::is_valid(bp) && (b.SqDistance2D(bp) < SQUARE(250.f))) {
+				barbBad = true;
+			}
+		}
+		if (barbBad) {
+			continue;
+		}
 		if (geom::is_valid(bp) && (bp.distance2D(start) < dist + 350.f) && terrainMgr->CanBeBuiltAtSafe(facDef, bp)) {
+			labSites.chosen.push_back(std::make_pair(bp, circuit->GetLastFrame()));  // batch18s
+			if (labSites.chosen.size() > 16) {
+				labSites.chosen.erase(labSites.chosen.begin());
+			}
+
 			const int f = circuit->GetLastFrame();
 			circuit->LOG("[SAFE LAB] ai=%d t=%d:%02d %s moved from %.0f,%.0f (%.0f from start) to %.0f,%.0f (%.0f from start, slot %d)",
 					circuit->GetSkirmishAIId(), f / 1800, (f / 30) % 60, facDef->GetDef()->GetName(), pos.x, pos.z, pos.distance2D(start),
@@ -1028,7 +1055,30 @@ void CBuilderManager::DequeueTask(IUnitTask* task, bool done)
 				}
 				BarbMexFlowLog(circuit);
 			}
+			if (!done && (taskB->GetBuildType() == IBuilderTask::BuildType::FACTORY) && (taskB->GetTarget() == nullptr)) {  // batch18s
+				SBarbLabSites& ls = barbLabSites[circuit->GetSkirmishAIId()];
+				const AIFloat3& sp = taskB->GetPosition();
+				const char* fsv = getenv("BARB_SAFE_LAB_FAIL_SEC");
+				const int failFrames = FRAMES_PER_SEC * (((fsv != nullptr) && (*fsv != 0)) ? atoi(fsv) : 30);
+				for (const auto& ch : ls.chosen) {
+					if ((ch.first.SqDistance2D(sp) < SQUARE(64.f)) && (circuit->GetLastFrame() - ch.second < failFrames)) {
+						bool known = false;
+						for (const AIFloat3& b : ls.bad) {
+							known |= (b.SqDistance2D(sp) < SQUARE(64.f));
+						}
+						if (!known) {
+							ls.bad.push_back(sp);
+							const int fr = circuit->GetLastFrame();
+							circuit->LOG("[SAFE LAB] ai=%d t=%d:%02d site %.0f,%.0f failed (%s) - marked bad (%d)",
+									circuit->GetSkirmishAIId(), fr / 1800, (fr / 30) % 60, sp.x, sp.z,
+									(barbAbortWhy != nullptr) ? barbAbortWhy : "other", (int)ls.bad.size());  // test-only - REMOVE BEFORE UPSTREAM
+						}
+						break;
+					}
+				}
+			}
 			if (!done && (taskB->GetBuildType() == IBuilderTask::BuildType::FACTORY)) {
+
   // batch18o [FAC ABORT] test-only - REMOVE BEFORE UPSTREAM
 				const int fr = circuit->GetLastFrame();
 				CCircuitDef* fd = taskB->GetBuildDef();
