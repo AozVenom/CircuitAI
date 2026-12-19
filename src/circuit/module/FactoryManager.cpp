@@ -1676,9 +1676,19 @@ void CFactoryManager::EnableFactory(CCircuitUnit* unit)
 	energyRequire += eiRequire;
 
 	if (factories.empty()) {
-		circuit->GetSetupManager()->SetBasePos(pos);
-		circuit->GetMilitaryManager()->MakeBaseDefence(pos);
+		AIFloat3 barbBase = pos;  // batch18t [BASE AT START] keep the base and its first defences by the start extractors
+		const AIFloat3 barbStart = circuit->GetSetupManager()->GetStartPos();
+		const float barbD = pos.distance2D(barbStart);
+		if (!BarbOff(circuit, "BARB_NO_BASE_AT_START") && (barbD > 200.f) && (barbD < 900.f)) {
+			barbBase = barbStart;
+			const int f = circuit->GetLastFrame();
+			circuit->LOG("[BASE AT START] ai=%d t=%d:%02d first factory %.0f from start: base and base defence at the start %.0f,%.0f",
+					circuit->GetSkirmishAIId(), f / 1800, (f / 30) % 60, barbD, barbStart.x, barbStart.z);  // test-only - REMOVE BEFORE UPSTREAM
+		}
+		circuit->GetSetupManager()->SetBasePos(barbBase);
+		circuit->GetMilitaryManager()->MakeBaseDefence(barbBase);
 	}
+
 
 	auto it = factoryDefs.find(unit->GetCircuitDef()->GetId());
 	if (it != factoryDefs.end()) {

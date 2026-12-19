@@ -1186,13 +1186,17 @@ IBuilderTask* CEconomyManager::BarbHomeSpots(CCircuitUnit* unit)
 		return nullptr;  // batch18o2
 	}
 	const bool barbComm = unit->GetCircuitDef()->IsRoleComm();  // batch18o3 commander fallback for spots left unbuilt
-	if (barbComm && (!ownOn || BarbOff(circuit, "BARB_NO_OWN_COMM"))) {
+	const bool startOn = !BarbOff(circuit, "BARB_NO_START_MEX");  // batch18t [START MEX]
+	const bool ownComm = ownOn && !BarbOff(circuit, "BARB_NO_OWN_COMM");
+	if (barbComm && !startOn && !ownComm) {
 		return nullptr;
 	}
 
+
 	CMetalManager* metalMgr = circuit->GetMetalManager();
 
-	if ((!ownOn && !conOn) || (circuit->GetFactoryManager()->GetFactoryCount() == 0) || !metalMgr->HasMetalSpots()) {
+	if ((!ownOn && !conOn && !startOn) || (circuit->GetFactoryManager()->GetFactoryCount() == 0) || !metalMgr->HasMetalSpots()) {  // batch18t
+
 		return nullptr;  // the base (factory) comes first
 	}
 	const int frame = circuit->GetLastFrame();
@@ -1306,11 +1310,16 @@ IBuilderTask* CEconomyManager::BarbHomeSpots(CCircuitUnit* unit)
 		if (unheldSince == 0) {
 			unheldSince = frame;
 		}
-		const bool commOk = !barbComm || (frame - unheldSince >= FRAMES_PER_SEC * (int)BarbSpotEnv("BARB_OWN_COMM_SEC", 60.f));
+		const bool isStart = spots[i].position.distance2D(start) <= BarbSpotEnv("BARB_OWN_NEAR_R", 450.f);  // batch18t
+		const bool act = ownOn || (startOn && isStart);
+		const bool commOk = !barbComm
+				|| (startOn && isStart && (spots[i].position.SqDistance2D(upos) < SQUARE(700.f)))  // batch18t commander rebuilds start extractors at once
+				|| (ownComm && (frame - unheldSince >= FRAMES_PER_SEC * (int)BarbSpotEnv("BARB_OWN_COMM_SEC", 60.f)));
 		if (!mexSpots[i].isOpen) {
 			++nQueued;
-			IBuilderTask* qt = barbFindMex(i);  // batch18o2
+			IBuilderTask* qt = act ? barbFindMex(i) : nullptr;  // batch18o2 (batch18t: only spots this AI acts on)
 			if ((qt != nullptr) && (barbComm ? commOk : !barbManned(qt)) && qt->CanAssignTo(unit) && !isEnemyNear(spots[i].position)
+
 
 				&& terrainMgr->CanReachAt(unit, spots[i].position, bdist))
 			{
@@ -1334,9 +1343,10 @@ IBuilderTask* CEconomyManager::BarbHomeSpots(CCircuitUnit* unit)
 			++nDanger;
 			continue;
 		}
-		if (!commOk) {
-			continue;  // batch18o3 the commander only takes spots the workers left alone for a while
+		if (!commOk || !act) {
+			continue;  // batch18o3 the commander only takes spots the workers left alone for a while (batch18t: or start spots)
 		}
+
 		if (!terrainMgr->CanReachAt(unit, p, bdist)) {
 
 			continue;
@@ -1354,14 +1364,16 @@ IBuilderTask* CEconomyManager::BarbHomeSpots(CCircuitUnit* unit)
 				ai, frame / 1800, (frame / 30) % 60, nHeld, (int)s.own.size(), nQueued, nFree, nDanger, nBlocked,
 				s.phase, s.spot, s.tries, s.fails);  // test-only - REMOVE BEFORE UPSTREAM
 	}
-	if (ownOn && (pick >= 0)) {
+	if (pick >= 0) {  // batch18t: own five, or a start extractor
 		const AIFloat3& p = spots[pick].position;
 		circuit->LOG("[OWN FIVE] ai=%d t=%d:%02d queue %s at %.0f,%.0f (%.0f from start) for %s, held %d/%d",
+
 				ai, frame / 1800, (frame / 30) % 60, pickDef->GetDef()->GetName(), p.x, p.z, p.distance2D(start),
 				unit->GetCircuitDef()->GetDef()->GetName(), nHeld, (int)s.own.size());  // test-only - REMOVE BEFORE UPSTREAM
 		return builderMgr->Enqueue(TaskB::Spot(IBuilderTask::BuildType::MEX, IBuilderTask::Priority::HIGH, pickDef, p, pick));
 	}
-	if (ownOn && (pickQ != nullptr)) {  // batch18o2
+	if (pickQ != nullptr) {  // batch18o2 (batch18t: own five, or a start extractor)
+
 		const AIFloat3& p = pickQ->GetPosition();
 		circuit->LOG("[OWN FIVE] ai=%d t=%d:%02d take over queued job at %.0f,%.0f (%.0f from start, %d on it) for %s",
 				ai, frame / 1800, (frame / 30) % 60, p.x, p.z, p.distance2D(start), (int)pickQ->GetAssignees().size(),
